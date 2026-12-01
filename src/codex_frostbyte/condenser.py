@@ -1,0 +1,473 @@
+"""Level 1 deterministic output condenser for AntigravityFrostByte."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from typing import Any
+
+# CSI, OSC, and 2-byte ESC sequences
+_ANSI_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b[@-Z\\-_]"
+)
+
+# PowerShell CLIXML stream pattern
+_CLIXML_HEADER_RE = re.compile(r"^#<\s*CLIXML\b", re.IGNORECASE)
+_CLIXML_TAG_RE = re.compile(r"<[^>]+>")
+_CLIXML_HEX_ESCAPE_RE = re.compile(r"_x[0-9a-fA-F]{4}_")
+
+
+_SIGNAL_RE = re.compile(
+    r"(?i)"
+    r"(?:\b(?:error|err|fatal|panic|exception|traceback|failed|failure|assert(?:ion)?error|"
+    r"syntaxerror|typeerror|valueerror|keyerror|importerror|modulenotfounderror|"
+    r"exit\s+(?:code|status)\s*:?\s*-?\d+|exited\s+with(?:\s+code)?\s+-?\d+|"
+    r"command\s+failed|segmentation\s+fault|core\s+dumped)\b"
+    r"|^\s*(?:E\s+|!+\s|FAIL\b|ERROR\b|FATAL\b|WARN(?:ING)?\b|Caused by:|File \"[^\"]+\", line \d+)"
+    r"|\b\d+\s+(?:passed|failed|skipped|errors?|warnings?|xfailed|xpassed)\b"
+    r"|\bRan\s+\d+\s+tests?\s+in\b"
+    r"|\bTests?\s*:\s*\d+)"
+)
+
+_ERROR_KEY_RE = re.compile(
+    r"(?i)^(?:err(?:or)?s?|exception|traceback|stack|fail(?:ed|ure|ures)?|warn(?:ing)?s?|status|exit_?code|code)$"
+)
+
+
+@dataclass(frozen=True)
+class CondenseResult:
+    """Output and metrics produced by condensing raw text."""
+
+    text: str
+    raw_bytes: int
+    out_bytes: int
+    raw_lines: int
+    out_lines: int
+    omitted_lines: int
+    est_tokens_saved: int
+    strategy: str
+    condensed: bool
+
+
+def _decode_clixml_escapes(match: re.Match[str]) -> str:
+    code = int(match.group(0)[2:6], 16)
+    return chr(code)
+
+
+def strip_clixml(text: str) -> str:
+    """Extract human-readable error/output streams from PowerShell CLIXML XML wrappers."""
+    if "#< CLIXML" not in text and "#<CLIXML" not in text:
+        return text
+
+    lines: list[str] = []
+    in_clixml = False
+    for line in text.splitlines():
+        if _CLIXML_HEADER_RE.match(line.strip()):
+            in_clixml = True
+            continue
+        if in_clixml:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            # Extract text from error strings <S S="Error">...</S> or warning <S S="Warning">
+            error_matches = re.findall(r'<S\s+S="(?:Error|Warning|Information)">([^<]*)</S>', line, re.IGNORECASE)
+            if error_matches:
+                for chunk in error_matches:
+                    decoded = _CLIXML_HEX_ESCAPE_RE.sub(_decode_clixml_escapes, chunk)
+                    for sub in decoded.splitlines():
+                        if sub.strip():
+                            lines.append(sub.strip())
+                continue
+            # If line is purely XML tags or progress records, discard
+            if line.startswith("<") and line.endswith(">"):
+                continue
+            # Strip residual tags if any mixed content
+            cleaned = _CLIXML_TAG_RE.sub("", line).strip()
+            if cleaned:
+                decoded = _CLIXML_HEX_ESCAPE_RE.sub(_decode_clixml_escapes, cleaned)
+                lines.append(decoded)
+        else:
+            lines.append(line)
+
+    return "\n".join(lines)
+
+
+def strip_ansi(text: str) -> str:
+    """Strip ANSI escape sequences and collapse carriage-return progress overwrites."""
+    text = strip_clixml(text)
+    no_ansi = _ANSI_RE.sub("", text)
+    normalized = no_ansi.replace("\r\n", "\n")
+    if "\r" not in normalized:
+        return normalized
+    lines: list[str] = []
+    for line in normalized.split("\n"):
+        if "\r" in line:
+            parts = [p for p in line.split("\r") if p]
+            lines.append(parts[-1] if parts else "")
+        else:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _collapse_whitespace_and_dedup(lines: list[str]) -> list[str]:
+    """Strip trailing spaces, collapse excessive blank lines, and dedup consecutive lines."""
+    out: list[str] = []
+    blank_run = 0
+    prev_line: str | None = None
+    repeat_count = 0
+
+    def _flush_repeats() -> None:
+        nonlocal repeat_count
+        if repeat_count >= 2:
+            out.append(f"  … (repeated {repeat_count} more times)")
+        elif repeat_count == 1 and prev_line is not None:
+            out.append(prev_line)
+        repeat_count = 0
+
+    for raw in lines:
+        line = raw.rstrip()
+        if not line:
+            _flush_repeats()
+            prev_line = None
+            blank_run += 1
+            if blank_run <= 1:
+                out.append("")
+            continue
+
+        blank_run = 0
+        if line == prev_line:
+            repeat_count += 1
+        else:
+            _flush_repeats()
+            out.append(line)
+            prev_line = line
+    _flush_repeats()
+    return out
+
+
+def _contains_error_signal(value: Any, depth: int = 0) -> bool:
+    """Detect whether a parsed JSON value carries error/failure signals."""
+    if depth > 4:
+        return False
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if _ERROR_KEY_RE.match(str(k)) and v not in (None, False, 0, "", [], {}):
+                if str(k).lower() == "status" and str(v).lower() in {"ok", "success", "passed", "healthy"}:
+                    continue
+                if str(k).lower() in {"code", "exit_code", "exitcode"} and v == 0:
+                    continue
+                return True
+            if _contains_error_signal(v, depth + 1):
+                return True
+        return False
+    if isinstance(value, list):
+        return any(_contains_error_signal(item, depth + 1) for item in value[:50])
+    if isinstance(value, str):
+        return bool(_SIGNAL_RE.search(value))
+    return False
+
+
+def _truncate_str(value: str, limit: int = 160) -> str:
+    if len(value) <= limit:
+        return value
+    return value[: limit - 1] + "…"
+
+
+def _summarize_json_value(value: Any, max_error_entries: int = 8) -> list[str] | None:
+    """Summarize large JSON into keys/counts while preserving error entries."""
+    lines: list[str] = []
+    if isinstance(value, dict):
+        keys = list(value.keys())
+        lines.append(f"JSON object ({len(keys)} keys): {', '.join(str(k) for k in keys[:25])}")
+        if len(keys) > 25:
+            lines.append(f"  … +{len(keys) - 25} more keys")
+        error_lines: list[str] = []
+        for k, v in value.items():
+            if _ERROR_KEY_RE.match(str(k)) or _contains_error_signal(v):
+                if isinstance(v, list):
+                    err_items = [item for item in v if _contains_error_signal(item)]
+                    chosen = err_items[:max_error_entries] if err_items else v[:3]
+                    error_lines.append(f"  {k} (list[{len(v)}], showing {len(chosen)}):")
+                    for item in chosen:
+                        error_lines.append(f"    - {_truncate_str(json.dumps(item, ensure_ascii=False), 240)}")
+                else:
+                    rendered = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+                    error_lines.append(f"  {k}: {_truncate_str(rendered, 240)}")
+            elif isinstance(v, list):
+                lines.append(f"  {k}: array[{len(v)}]")
+            elif isinstance(v, dict):
+                lines.append(f"  {k}: object[{len(v)} keys]")
+        if error_lines:
+            lines.append("Preserved error/status fields:")
+            lines.extend(error_lines[:30])
+        return lines
+
+    if isinstance(value, list):
+        lines.append(f"JSON array ({len(value)} items)")
+        if value and isinstance(value[0], dict):
+            sample_keys = list(value[0].keys())[:15]
+            lines.append(f"Sample item keys: {', '.join(str(k) for k in sample_keys)}")
+        err_items = [item for item in value if _contains_error_signal(item)]
+        if err_items:
+            lines.append(f"Preserved error entries ({len(err_items)} matching, showing {min(len(err_items), max_error_entries)}):")
+            for item in err_items[:max_error_entries]:
+                lines.append(f"  - {_truncate_str(json.dumps(item, ensure_ascii=False), 240)}")
+        elif value:
+            lines.append(f"First item: {_truncate_str(json.dumps(value[0], ensure_ascii=False), 200)}")
+            if len(value) > 1:
+                lines.append(f"Last item: {_truncate_str(json.dumps(value[-1], ensure_ascii=False), 200)}")
+        return lines
+
+    return None
+
+
+def _try_summarize_json_or_jsonl(text: str) -> tuple[list[str], str] | None:
+    stripped = text.strip()
+    if not stripped:
+        return None
+
+    # 1. Single JSON document
+    if (stripped.startswith("{") and stripped.endswith("}")) or (
+        stripped.startswith("[") and stripped.endswith("]")
+    ):
+        try:
+            parsed = json.loads(stripped)
+            summary = _summarize_json_value(parsed)
+            if summary:
+                return summary, "json"
+        except json.JSONDecodeError:
+            pass
+
+    # 2. JSONL stream
+    raw_lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if len(raw_lines) >= 6 and all(ln.startswith("{") and ln.endswith("}") for ln in raw_lines[:6]):
+        parsed_rows: list[dict[str, Any]] = []
+        all_keys: list[str] = []
+        seen_keys: set[str] = set()
+        for ln in raw_lines:
+            try:
+                obj = json.loads(ln)
+            except json.JSONDecodeError:
+                return None
+            if not isinstance(obj, dict):
+                return None
+            parsed_rows.append(obj)
+            for k in obj.keys():
+                ks = str(k)
+                if ks not in seen_keys:
+                    seen_keys.add(ks)
+                    all_keys.append(ks)
+
+        out: list[str] = [
+            f"JSONL stream ({len(parsed_rows)} records); keys: {', '.join(all_keys[:20])}"
+        ]
+        if len(all_keys) > 20:
+            out.append(f"  … +{len(all_keys) - 20} more keys")
+        err_rows = [row for row in parsed_rows if _contains_error_signal(row)]
+        if err_rows:
+            out.append(f"Preserved error/warning records ({len(err_rows)} total, showing {min(len(err_rows), 10)}):")
+            for row in err_rows[:10]:
+                out.append(f"  - {_truncate_str(json.dumps(row, ensure_ascii=False), 240)}")
+        else:
+            out.append(f"First record: {_truncate_str(json.dumps(parsed_rows[0], ensure_ascii=False), 200)}")
+            out.append(f"Last record: {_truncate_str(json.dumps(parsed_rows[-1], ensure_ascii=False), 200)}")
+        return out, "jsonl"
+
+    return None
+
+
+def _select_head_signal_tail(lines: list[str], budget_bytes: int) -> tuple[list[str], int]:
+    """Keep head, high-signal lines, and tail within budget_bytes."""
+    n = len(lines)
+    if n == 0:
+        return [], 0
+
+    head_count = min(n, min(20, max(5, n // 5)))
+    tail_count = min(n, min(30, max(8, n // 4)))
+
+    selected: set[int] = set(range(0, head_count))
+    selected.update(range(max(0, n - tail_count), n))
+
+    # Preserve signal lines in the middle (up to 40 lines to avoid flooding)
+    signal_indices = [
+        idx for idx in range(head_count, max(head_count, n - tail_count)) if _SIGNAL_RE.search(lines[idx])
+    ]
+    for idx in signal_indices[:40]:
+        selected.add(idx)
+
+    def _render(indices: set[int]) -> tuple[list[str], int]:
+        sorted_idx = sorted(indices)
+        rendered: list[str] = []
+        omitted = 0
+        prev = -1
+        for idx in sorted_idx:
+            if prev != -1 and idx > prev + 1:
+                gap = idx - prev - 1
+                omitted += gap
+                rendered.append(f"… {gap} lines omitted …")
+            rendered.append(lines[idx])
+            prev = idx
+        return rendered, omitted
+
+    rendered, omitted = _render(selected)
+    total_bytes = len("\n".join(rendered).encode("utf-8"))
+    if total_bytes <= budget_bytes:
+        return rendered, omitted
+
+    # Progressively trim non-signal middle/head/tail lines until within budget_bytes
+    head_idx = list(range(0, head_count))
+    tail_idx = list(range(max(0, n - tail_count), n))
+    sig_set = set(signal_indices[:40])
+
+    # Shrink head from the end and tail from the start, keeping at least 3 head & 5 tail
+    while total_bytes > budget_bytes and (len(head_idx) > 3 or len(tail_idx) > 5):
+        if len(head_idx) > 3:
+            removed = head_idx.pop()
+            if removed not in sig_set and removed not in tail_idx:
+                selected.discard(removed)
+        if len(tail_idx) > 5:
+            removed = tail_idx.pop(0)
+            if removed not in sig_set and removed not in head_idx:
+                selected.discard(removed)
+        rendered, omitted = _render(selected)
+        total_bytes = len("\n".join(rendered).encode("utf-8"))
+
+    # If still over budget (e.g. many or very long signal lines), drop earlier signals
+    if total_bytes > budget_bytes and sig_set:
+        for idx in list(sorted(sig_set)):
+            selected.discard(idx)
+            rendered, omitted = _render(selected)
+            total_bytes = len("\n".join(rendered).encode("utf-8"))
+            if total_bytes <= budget_bytes:
+                break
+
+    # Final hard character clamp on individual lines if still oversized
+    if total_bytes > budget_bytes:
+        clamped: list[str] = []
+        running = 0
+        for line in rendered:
+            line_b = len((line + "\n").encode("utf-8"))
+            if running + line_b > budget_bytes:
+                remaining = max(40, budget_bytes - running - 4)
+                truncated = line.encode("utf-8")[:remaining].decode("utf-8", errors="ignore") + "…"
+                clamped.append(truncated)
+                break
+            clamped.append(line)
+            running += line_b
+        omitted = max(omitted, n - len(clamped))
+        return clamped, omitted
+
+    return rendered, omitted
+
+
+def _format_with_header(body: str, raw_bytes: int) -> tuple[str, int, int]:
+    """Prepend the frostbyte summary header and compute exact out_bytes and est_tokens_saved."""
+    body_bytes = len(body.encode("utf-8"))
+    # Two-pass header measurement so header byte count reflects final out_bytes
+    est_saved = max(0, (raw_bytes - body_bytes) // 4)
+    header = f"[frostbyte: condensed {raw_bytes}→{body_bytes} bytes (~{est_saved} tokens saved)]"
+    for _ in range(2):
+        full = f"{header}\n{body}" if body else header
+        out_bytes = len(full.encode("utf-8"))
+        est_saved = max(0, (raw_bytes - out_bytes) // 4)
+        header = f"[frostbyte: condensed {raw_bytes}→{out_bytes} bytes (~{est_saved} tokens saved)]"
+    full = f"{header}\n{body}" if body else header
+    out_bytes = len(full.encode("utf-8"))
+    est_saved = max(0, (raw_bytes - out_bytes) // 4)
+    return full, out_bytes, est_saved
+
+
+def condense(text: str, max_bytes: int = 4096) -> CondenseResult:
+    """Condense raw tool/command text deterministically while preserving signals."""
+    raw_bytes = len(text.encode("utf-8"))
+    raw_lines_list = text.splitlines()
+    raw_lines = len(raw_lines_list)
+
+    if raw_bytes == 0:
+        return CondenseResult(
+            text="",
+            raw_bytes=0,
+            out_bytes=0,
+            raw_lines=0,
+            out_lines=0,
+            omitted_lines=0,
+            est_tokens_saved=0,
+            strategy="passthrough",
+            condensed=False,
+        )
+
+    cleaned = strip_ansi(text)
+    cleaned_lines = _collapse_whitespace_and_dedup(cleaned.split("\n"))
+    cleaned_body = "\n".join(cleaned_lines)
+    cleaned_bytes = len(cleaned_body.encode("utf-8"))
+
+    # Passthrough when already compact and nothing significant changed
+    if raw_bytes <= max_bytes and cleaned_bytes >= raw_bytes - 32:
+        return CondenseResult(
+            text=text,
+            raw_bytes=raw_bytes,
+            out_bytes=raw_bytes,
+            raw_lines=raw_lines,
+            out_lines=raw_lines,
+            omitted_lines=0,
+            est_tokens_saved=0,
+            strategy="passthrough",
+            condensed=False,
+        )
+
+    strategy = "clean"
+    omitted = max(0, raw_lines - len(cleaned_lines))
+    candidate_lines = cleaned_lines
+
+    if cleaned_bytes > max_bytes:
+        json_summary = _try_summarize_json_or_jsonl(cleaned)
+        if json_summary is not None:
+            candidate_lines, strategy = json_summary
+            omitted = max(0, raw_lines - len(candidate_lines))
+        else:
+            strategy = "head_tail"
+
+    candidate_body = "\n".join(candidate_lines)
+    header_reserve = 80
+    body_budget = max(128, max_bytes - header_reserve)
+
+    if len(candidate_body.encode("utf-8")) > body_budget:
+        truncated_lines, trunc_omitted = _select_head_signal_tail(candidate_lines, body_budget)
+        candidate_body = "\n".join(truncated_lines)
+        if strategy in {"clean", "head_tail"}:
+            strategy = "head_tail"
+            omitted = max(omitted, trunc_omitted)
+        else:
+            strategy = f"{strategy}+head_tail"
+            omitted = max(omitted, trunc_omitted)
+
+    final_text, out_bytes, est_saved = _format_with_header(candidate_body, raw_bytes)
+    if out_bytes >= raw_bytes:
+        # Never expand output beyond raw input
+        return CondenseResult(
+            text=text,
+            raw_bytes=raw_bytes,
+            out_bytes=raw_bytes,
+            raw_lines=raw_lines,
+            out_lines=raw_lines,
+            omitted_lines=0,
+            est_tokens_saved=0,
+            strategy="passthrough",
+            condensed=False,
+        )
+
+    out_lines = len(final_text.splitlines())
+    return CondenseResult(
+        text=final_text,
+        raw_bytes=raw_bytes,
+        out_bytes=out_bytes,
+        raw_lines=raw_lines,
+        out_lines=out_lines,
+        omitted_lines=omitted,
+        est_tokens_saved=est_saved,
+        strategy=strategy,
+        condensed=True,
+    )
