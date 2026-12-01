@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from .cache import CommandCache, is_idempotent_command
-from .condenser import condense
+from .condenser import condense, resolve_command_caps
 from .config import Config
 from .ledger import record_saving
 
@@ -85,9 +85,20 @@ def exec_condensed(
     if err:
         combined = f"{out}\n{err}".strip("\n") if out else err
 
+    budget_bytes, budget_lines, _cmd_kind = resolve_command_caps(
+        command,
+        max_bytes=cfg.max_bytes,
+        max_lines=cfg.max_lines,
+        search_max_bytes=cfg.search_max_bytes,
+        log_max_bytes=cfg.log_max_bytes,
+        file_max_bytes=cfg.file_max_bytes,
+    )
     res = condense(
         combined,
-        max_bytes=cfg.max_bytes,
+        max_bytes=budget_bytes,
+        max_lines=budget_lines,
+        kind=_cmd_kind if _cmd_kind != "default" else "",
+        command=command,
     )
     orig_bytes = res.raw_bytes
 

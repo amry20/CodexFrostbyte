@@ -84,6 +84,37 @@ def _rewrite_cached_history(base: Path) -> bool:
     return _env_bool("FROSTBYTE_REWRITE_CACHED_HISTORY", enabled)
 
 
+def _compaction_bool(base: Path, key: str, env_name: str, default: bool) -> bool:
+    config_path = base / "config.toml"
+    val = default
+    if config_path.is_file():
+        with config_path.open("rb") as config_file:
+            data = tomllib.load(config_file)
+        compaction = data.get("compaction", {})
+        if isinstance(compaction, dict) and key in compaction:
+            raw = compaction[key]
+            if not isinstance(raw, bool):
+                raise ValueError(f"{key} must be a boolean in {config_path}")
+            val = raw
+    return _env_bool(env_name, val)
+
+
+def _compaction_int(base: Path, key: str, env_name: str, default: int, *, minimum: int = 1) -> int:
+    config_path = base / "config.toml"
+    val = default
+    if config_path.is_file():
+        with config_path.open("rb") as config_file:
+            data = tomllib.load(config_file)
+        compaction = data.get("compaction", {})
+        if isinstance(compaction, dict) and key in compaction:
+            raw = compaction[key]
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                raise ValueError(f"{key} must be an integer in {config_path}")
+            val = raw
+    resolved = _env_int(env_name, val)
+    return max(minimum, resolved)
+
+
 @dataclass(frozen=True)
 class Config:
     """Runtime configuration resolved from a config file and environment variables."""
@@ -91,6 +122,9 @@ class Config:
     bypass: bool = False
     max_lines: int = 60
     max_bytes: int = 4_096
+    search_max_bytes: int = 2_048
+    log_max_bytes: int = 2_560
+    file_max_bytes: int = 2_560
     cache_ttl: int = 300
     cache_enabled: bool = True
     ledger_path: Path = Path.home() / ".codex" / "frostbyte" / "ledger.jsonl"
@@ -100,6 +134,12 @@ class Config:
     server_compact_threshold: int = 0
     stable_prompt_cache_key: bool = False
     rewrite_cached_history: bool = True
+    auto_compact_enabled: bool = True
+    auto_compact_min_items: int = 40
+    auto_compact_min_chars: int = 140_000
+    auto_compact_tail_keep: int = 8
+    delta_file_threshold: int = 8_000
+    delta_file_budget: int = 6_000
 
     @classmethod
     def from_env(cls) -> Config:
@@ -110,6 +150,9 @@ class Config:
             bypass=_env_bool("FROSTBYTE_BYPASS", False),
             max_lines=_env_int("FROSTBYTE_MAX_LINES", 60),
             max_bytes=_env_int("FROSTBYTE_MAX_BYTES", 4_096),
+            search_max_bytes=_env_int("FROSTBYTE_SEARCH_MAX_BYTES", 2_048),
+            log_max_bytes=_env_int("FROSTBYTE_LOG_MAX_BYTES", 2_560),
+            file_max_bytes=_env_int("FROSTBYTE_FILE_MAX_BYTES", 2_560),
             cache_ttl=_env_int("FROSTBYTE_CACHE_TTL", 300),
             cache_enabled=_env_bool("FROSTBYTE_CACHE", True),
             ledger_path=ledger,
@@ -119,4 +162,16 @@ class Config:
             server_compact_threshold=_server_compact_threshold(base),
             stable_prompt_cache_key=_stable_prompt_cache_key(base),
             rewrite_cached_history=_rewrite_cached_history(base),
+            auto_compact_enabled=_compaction_bool(base, "auto_compact_enabled", "FROSTBYTE_AUTO_COMPACT", True),
+            auto_compact_min_items=_compaction_int(
+                base, "auto_compact_min_items", "FROSTBYTE_AUTO_COMPACT_MIN_ITEMS", 40, minimum=10
+            ),
+            auto_compact_min_chars=_compaction_int(
+                base, "auto_compact_min_chars", "FROSTBYTE_AUTO_COMPACT_MIN_CHARS", 140_000, minimum=10_000
+            ),
+            auto_compact_tail_keep=_compaction_int(
+                base, "auto_compact_tail_keep", "FROSTBYTE_AUTO_COMPACT_TAIL_KEEP", 8, minimum=2
+            ),
+            delta_file_threshold=_env_int("FROSTBYTE_DELTA_FILE_THRESHOLD", 8_000),
+            delta_file_budget=_env_int("FROSTBYTE_DELTA_FILE_BUDGET", 6_000),
         )

@@ -49,11 +49,13 @@ echo   [1] Open VS Code (with Codex Extension routed via MITM)
 echo   [2] Open Codex Desktop App (routed via MITM)
 echo   [3] Open PowerShell shell (for Codex CLI routed via MITM)
 echo   [4] Open Web Monitor Dashboard only (http://127.0.0.1:8788/)
+echo   [5] Generate Handoff Summary from latest Codex session (copy to clipboard)
 echo.
-set /p CHOICE="Select [1/2/3/4] (default 1): "
+set /p CHOICE="Select [1/2/3/4/5] (default 1): "
 if "%CHOICE%"=="2" goto launch_desktop
 if "%CHOICE%"=="3" goto launch_powershell
 if "%CHOICE%"=="4" goto launch_dashboard
+if "%CHOICE%"=="5" goto launch_handoff
 
 :launch_vscode
 tasklist /FI "IMAGENAME eq Code.exe" 2>nul | find /I "Code.exe" >nul
@@ -84,6 +86,14 @@ echo.
 echo === Post-Launch Status ===
 python -m codex_frostbyte status --port 8788 --mitm-port 8083
 echo Monitor live at: http://127.0.0.1:8788/
+goto :eof
+
+:launch_handoff
+echo.
+echo === Session Handoff Summary ===
+python -m codex_frostbyte handoff --copy
+echo.
+pause
 goto :eof
 
 :launch_desktop

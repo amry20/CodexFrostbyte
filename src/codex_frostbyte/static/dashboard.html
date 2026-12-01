@@ -932,6 +932,7 @@
       <button type="button" class="nav-tab active" role="tab" aria-selected="true" data-tab="overview" onclick="setTab('overview', this)">Overview</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="cli" onclick="setTab('cli', this)">CLI Condenser</button>
       <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="mitm" onclick="setTab('mitm', this)">MITM &amp; Logs</button>
+      <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="ab" onclick="setTab('ab', this)">Session &amp; A/B</button>
     </nav>
   </div>
 
@@ -1222,6 +1223,44 @@
         </table>
       </div>
     </article>
+
+    <article id="panel-session-ab" class="panel span-12">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2>Codex Session Quota &amp; A/B Measurement</h2>
+          <span id="ab-summary-badge" class="panel-meta">0 runs</span>
+        </div>
+        <div class="toolbar">
+          <button id="btn-copy-handoff" type="button" class="btn" onclick="copyHandoff()" title="Generate &amp; copy handoff summary from latest Codex session">Copy Handoff</button>
+        </div>
+      </div>
+      <div class="panel-body" style="padding-bottom:8px;">
+        <div class="usage-stats">
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="swatch mitm"></span>5h Primary Quota Used</span>
+            <span id="sess-q5" class="stat-tile-val">n/a</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="swatch think"></span>7d Secondary Quota Used</span>
+            <span id="sess-q7" class="stat-tile-val">n/a</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="swatch cli"></span>Session Compactions</span>
+            <span id="sess-compactions" class="stat-tile-val">0</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-tile-lbl"><span class="swatch eff"></span>Latest Session Cache Read</span>
+            <span id="sess-cache" class="stat-tile-val">0%</span>
+          </div>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Cohort</th><th class="num">Runs</th><th class="num">Avg Input</th><th class="num">Avg Uncached</th><th class="num">Cache Read</th><th class="num">Avg Output</th><th class="num">Compactions</th><th class="num">Avg 5h Quota Delta</th></tr></thead>
+          <tbody id="tbl-ab"></tbody>
+        </table>
+      </div>
+    </article>
   </section>
 </main>
 
@@ -1347,8 +1386,9 @@ function setTab(tab, el) {
   const pMitmRec = document.getElementById('panel-mitm-recent');
   const pMitmLog = document.getElementById('panel-mitm-logs');
   const pOutUsage = document.getElementById('panel-output-usage');
+  const pSessAb = document.getElementById('panel-session-ab');
 
-  [pCliRec, pCliTop, pMitmRec, pMitmLog, pOutUsage].forEach(p => {
+  [pCliRec, pCliTop, pMitmRec, pMitmLog, pOutUsage, pSessAb].forEach(p => {
     p.classList.remove('is-hidden', 'span-4', 'span-5', 'span-7', 'span-8');
   });
 
@@ -1367,14 +1407,25 @@ function setTab(tab, el) {
     pMitmRec.classList.add('is-hidden');
     pMitmLog.classList.add('is-hidden');
     pOutUsage.classList.add('is-hidden');
+    pSessAb.classList.add('is-hidden');
     pCliRec.classList.add('span-8');
     pCliTop.classList.add('span-4');
+  } else if (tab === 'ab') {
+    ws.classList.add('focused');
+    kpis.classList.add('is-hidden');
+    insights.classList.add('is-hidden');
+    pCliRec.classList.add('is-hidden');
+    pCliTop.classList.add('is-hidden');
+    pMitmRec.classList.add('is-hidden');
+    pMitmLog.classList.add('is-hidden');
+    pOutUsage.classList.add('is-hidden');
   } else {
     ws.classList.add('focused');
     kpis.classList.add('is-hidden');
     insights.classList.add('is-hidden');
     pCliRec.classList.add('is-hidden');
     pCliTop.classList.add('is-hidden');
+    pSessAb.classList.add('is-hidden');
     pMitmRec.classList.add('span-5');
     pMitmLog.classList.add('span-7');
   }
@@ -1538,6 +1589,69 @@ function renderSparkline(cliRows) {
   });
 }
 
+function copyHandoff() {
+  const btn = document.getElementById('btn-copy-handoff');
+  fetch('/api/handoff', { cache: 'no-store' })
+    .then(r => r.json())
+    .then(data => {
+      const text = data && data.summary ? data.summary : '';
+      if (!text) {
+        btn.textContent = 'No session';
+        setTimeout(() => { btn.textContent = 'Copy Handoff'; }, 1500);
+        return;
+      }
+      if (navigator.clipboard) {
+        return navigator.clipboard.writeText(text).then(() => {
+          btn.textContent = 'Copied';
+          setTimeout(() => { btn.textContent = 'Copy Handoff'; }, 1500);
+        });
+      }
+    })
+    .catch(() => {});
+}
+
+function renderSessionAndAb(d) {
+  const sess = d.session || {};
+  document.getElementById('sess-q5').textContent =
+    sess.primary_used_percent !== null && sess.primary_used_percent !== undefined
+      ? sess.primary_used_percent + '%'
+      : 'n/a';
+  document.getElementById('sess-q7').textContent =
+    sess.secondary_used_percent !== null && sess.secondary_used_percent !== undefined
+      ? sess.secondary_used_percent + '%'
+      : 'n/a';
+  document.getElementById('sess-compactions').textContent = fmtNum(sess.compactions || 0);
+  document.getElementById('sess-cache').textContent =
+    (sess.cache_hit_pct || 0) + '% (' + fmtNum(sess.uncached_input_tokens || 0) + ' uncached)';
+
+  const exp = d.experiments || {};
+  const groups = exp.groups || {};
+  const comp = exp.comparison || {};
+  const deltaText = comp.uncached_input_tokens_delta_percent !== undefined && comp.uncached_input_tokens_delta_percent !== null
+    ? ' · uncached ' + (comp.uncached_input_tokens_delta_percent > 0 ? '+' : '') + comp.uncached_input_tokens_delta_percent + '%'
+    : '';
+  document.getElementById('ab-summary-badge').textContent =
+    fmtNum(exp.total_runs || 0) + ' runs' + deltaText;
+
+  const entries = Object.entries(groups);
+  document.getElementById('tbl-ab').innerHTML = entries.map(([label, g]) => {
+    const pillCls = label === 'treatment' ? 'green' : (label === 'baseline' ? 'amber' : 'blue');
+    const qDelta = g.avg_quota_delta_percent !== null && g.avg_quota_delta_percent !== undefined
+      ? g.avg_quota_delta_percent + '%'
+      : 'n/a';
+    return '<tr>' +
+      '<td><span class="pill ' + pillCls + '">' + esc(label) + '</span></td>' +
+      '<td class="mono num">' + fmtNum(g.runs) + '</td>' +
+      '<td class="mono num">' + fmtNum(g.avg_input_tokens) + '</td>' +
+      '<td class="mono num">' + fmtNum(g.avg_uncached_input_tokens) + '</td>' +
+      '<td class="mono num">' + (g.avg_cache_hit_percent || 0) + '%</td>' +
+      '<td class="mono num">' + fmtNum(g.avg_output_tokens) + '</td>' +
+      '<td class="mono num">' + (g.avg_compactions || 0) + '</td>' +
+      '<td class="mono num">' + qDelta + '</td>' +
+      '</tr>';
+  }).join('') || '<tr><td colspan="8" class="empty-cell">No A/B runs recorded yet. Run codex-frostbyte ab record --label baseline|treatment</td></tr>';
+}
+
 function renderOutputUsage(d) {
   const usage = (d.mitm && d.mitm.output_usage) || {};
   const rows = (usage.recent || []).filter(r => {
@@ -1631,6 +1745,7 @@ function render(d) {
   renderSparkline((d.cli && d.cli.recent) || []);
 
   renderOutputUsage(d);
+  renderSessionAndAb(d);
 
   // MITM recent
   const mitmRows = mitm.recent || [];

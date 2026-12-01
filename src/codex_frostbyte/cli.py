@@ -6,11 +6,15 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 from .config import Config, codex_home
 from .dashboard import _is_port_open
+from .experiments import clear_experiments, record_experiment, summarize_experiments
+from .handoff import build_handoff_summary, find_latest_session, read_session_telemetry
 from .hook import handle_hook_stdin
 from .installer import hook_review_recorded, install_codex, uninstall_codex
 from .ledger import read_mitm_activity, summarize_ledger
@@ -65,8 +69,9 @@ def _cmd_bypass(args: argparse.Namespace) -> int:
     return exec_condensed(" ".join(cmd_parts), bypass=True)
 
 
-def _cmd_install() -> int:
-    paths = install_codex()
+def _cmd_install(native_compact_limit: int = 80_000) -> int:
+    limit = native_compact_limit if native_compact_limit and native_compact_limit >= 20_000 else None
+    paths = install_codex(native_compact_limit=limit)
     print("Installed CodexFrostByte:")
     for k, p in paths.items():
         print(f"  {k}: {p}")
@@ -80,6 +85,26 @@ def _cmd_uninstall() -> int:
     return 0
 
 
+def _latest_session_brief(sessions_root: Path | None = None) -> dict[str, object] | None:
+    path = find_latest_session(sessions_root=sessions_root)
+    if path is None:
+        return None
+    tel = read_session_telemetry(path)
+    usage = tel.get("total_token_usage") or {}
+    rl = tel.get("rate_limits") or {}
+    primary = rl.get("primary") if isinstance(rl, dict) else {}
+    secondary = rl.get("secondary") if isinstance(rl, dict) else {}
+    return {
+        "session_id": tel.get("session_id") or path.stem,
+        "compactions": int(tel.get("compactions") or 0),
+        "input_tokens": int(usage.get("input_tokens") or 0),
+        "cached_input_tokens": int(usage.get("cached_input_tokens") or 0),
+        "output_tokens": int(usage.get("output_tokens") or 0),
+        "primary_used_percent": primary.get("used_percent") if isinstance(primary, dict) else None,
+        "secondary_used_percent": secondary.get("used_percent") if isinstance(secondary, dict) else None,
+    }
+
+
 def _cmd_stats() -> int:
     cfg = Config.from_env()
     s = summarize_ledger(cfg.ledger_path)
@@ -88,6 +113,21 @@ def _cmd_stats() -> int:
     print(f"Condensed bytes: {s['condensed_bytes']:,}")
     print(f"Saved bytes:     {s['saved_bytes']:,}")
     print(f"Est tokens saved:{s['est_tokens_saved']:,}")
+    brief = _latest_session_brief()
+    if brief is not None:
+        q5 = brief["primary_used_percent"]
+        q7 = brief["secondary_used_percent"]
+        q_str = f"5h={q5}%" if q5 is not None else "5h=n/a"
+        if q7 is not None:
+            q_str += f", 7d={q7}%"
+        print(
+            f"Latest session:  {brief['session_id']} "
+            f"(in={brief['input_tokens']:,}, cached={brief['cached_input_tokens']:,}, "
+            f"out={brief['output_tokens']:,}, compactions={brief['compactions']}, {q_str})"
+        )
+    exp = summarize_experiments(cfg.ledger_path)
+    if exp["total_runs"] > 0:
+        print(f"A/B experiments: {exp['total_runs']} runs ({', '.join(exp['groups'].keys())})")
     return 0
 
 
@@ -139,6 +179,18 @@ def _cmd_doctor(codex_dir: Path | None = None) -> int:
     agents_text = agents_path.read_text(encoding="utf-8", errors="replace") if agents_path.is_file() else ""
     agents_ok = "CODEX-FROSTBYTE:START" in agents_text or "FROSTBYTE.md" in agents_text
     print(f"[{'OK' if agents_ok else 'WARN'}] AGENTS.md has CodexFrostByte rules ({agents_path})")
+
+    native_limit = None
+    if cfg_path.is_file():
+        try:
+            parsed_cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+            native_limit = parsed_cfg.get("model_auto_compact_token_limit")
+        except tomllib.TOMLDecodeError:
+            native_limit = None
+    if native_limit is not None:
+        print(f"[OK] Native auto-compact limit: {native_limit} tokens ({cfg_path})")
+    else:
+        print(f"[INFO] Native auto-compact limit not set (run 'codex-frostbyte native-compact --limit 80000')")
 
     mitmdump = shutil.which("mitmdump")
     print(f"[{'OK' if mitmdump else 'WARN'}] mitmdump on PATH ({mitmdump or 'not found'})")
@@ -198,6 +250,14 @@ def _cmd_status(
         proc_str = ", ".join(f"{label}={'RUNNING' if up else 'stopped'}" for label, up in procs)
         print(f"Processes      : {proc_str}")
     print(f"Ledger Savings : {summary['events']} events, ~{summary['est_tokens_saved']:,} tokens saved")
+    brief = _latest_session_brief(target / "sessions" if (target / "sessions").is_dir() else None)
+    if brief is not None:
+        q5 = brief["primary_used_percent"]
+        q_lbl = f"{q5}% used" if q5 is not None else "n/a"
+        print(
+            f"Session Quota  : 5h={q_lbl}, compactions={brief['compactions']}, "
+            f"session={brief['session_id']}"
+        )
     return 0
 
 
@@ -241,6 +301,84 @@ def _cmd_native_compact_status(changed: bool) -> str:
     return "configured" if changed else "already configured"
 
 
+def _cmd_handoff(args: argparse.Namespace) -> int:
+    session_path = find_latest_session(session_id=args.session_id or None)
+    if session_path is None:
+        print("No Codex session rollout JSONL found under ~/.codex/sessions.", file=sys.stderr)
+        return 1
+    if args.json:
+        telemetry = read_session_telemetry(session_path)
+        payload = {
+            "session_path": str(session_path),
+            "telemetry": telemetry,
+            "handoff": build_handoff_summary(session_path, max_chars=args.max_chars),
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+    summary = build_handoff_summary(session_path, max_chars=args.max_chars)
+    if args.copy and os.name == "nt":
+        try:
+            subprocess.run(["clip"], input=summary, text=True, check=True)
+            print("[Copied handoff summary to Windows clipboard]\n", file=sys.stderr)
+        except Exception as exc:
+            print(f"[WARN] Could not copy to clipboard: {exc}", file=sys.stderr)
+    print(summary)
+    return 0
+
+
+def _cmd_ab(args: argparse.Namespace) -> int:
+    cfg = Config.from_env()
+    action = args.ab_action
+    if action == "record":
+        entry = record_experiment(
+            cfg.ledger_path,
+            label=args.label,
+            task_id=args.task or "",
+            session_id=args.session_id or "",
+            quota_delta_percent=args.quota_delta,
+            notes=args.notes or "",
+        )
+        print(
+            f"Recorded {entry['label']} run {entry['run_id']} "
+            f"(session={entry['session_id'] or 'none'}, in={entry['input_tokens']:,}, "
+            f"uncached={entry['uncached_input_tokens']:,}, out={entry['output_tokens']:,}, "
+            f"cache={entry['cache_hit_percent']}%, 5h_quota={entry['quota_used_percent']})"
+        )
+        return 0
+    if action == "clear":
+        clear_experiments(cfg.ledger_path)
+        print("Cleared recorded A/B experiments.")
+        return 0
+
+    summary = summarize_experiments(cfg.ledger_path)
+    if getattr(args, "json", False):
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+    if summary["total_runs"] == 0:
+        print("No A/B experiment runs recorded yet.")
+        return 0
+    print(f"A/B Experiments ({summary['total_runs']} total runs):")
+    for label, stats in summary["groups"].items():
+        q_delta = f"{stats['avg_quota_delta_percent']}%" if stats["avg_quota_delta_percent"] is not None else "n/a"
+        print(
+            f"  {label:<10} runs={stats['runs']} avg_in={stats['avg_input_tokens']:,} "
+            f"avg_uncached={stats['avg_uncached_input_tokens']:,} cache={stats['avg_cache_hit_percent']}% "
+            f"avg_out={stats['avg_output_tokens']:,} compactions={stats['avg_compactions']} "
+            f"avg_quota_delta={q_delta}"
+        )
+    comp = summary.get("comparison") or {}
+    if comp:
+        print("Treatment vs Baseline:")
+        print(
+            f"  input={comp.get('input_tokens_delta_percent')}% "
+            f"uncached={comp.get('uncached_input_tokens_delta_percent')}% "
+            f"output={comp.get('output_tokens_delta_percent')}% "
+            f"cache_pts={comp.get('cache_hit_delta_points')} "
+            f"quota_delta={comp.get('quota_delta_percent_change')}%"
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     _force_utf8_stdio()
     parser = argparse.ArgumentParser(prog="codex-frostbyte")
@@ -256,7 +394,13 @@ def main(argv: list[str] | None = None) -> int:
     p_bypass = sub.add_parser("bypass", help="Execute a command without condensing")
     p_bypass.add_argument("command", nargs=argparse.REMAINDER)
 
-    sub.add_parser("install", help="Install CodexFrostByte into ~/.codex")
+    p_install = sub.add_parser("install", help="Install CodexFrostByte into ~/.codex")
+    p_install.add_argument(
+        "--native-compact-limit",
+        type=int,
+        default=80_000,
+        help="Set model_auto_compact_token_limit if unset (default: 80000, 0 to skip)",
+    )
     sub.add_parser("uninstall", help="Remove CodexFrostByte from ~/.codex")
     sub.add_parser("doctor", help="Check CodexFrostByte installation and MITM readiness")
     sub.add_parser("stats", help="Show token savings summary")
@@ -278,6 +422,24 @@ def main(argv: list[str] | None = None) -> int:
     p_native = sub.add_parser("native-compact", help="Configure Codex's native auto-compaction")
     p_native.add_argument("--limit", type=int, default=80_000, help="Token limit (default: 80000)")
 
+    p_handoff = sub.add_parser("handoff", help="Generate compact handoff summary from latest Codex session")
+    p_handoff.add_argument("--session-id", default="", help="Specific session ID prefix/substring")
+    p_handoff.add_argument("--max-chars", type=int, default=1800, help="Max summary characters (default: 1800)")
+    p_handoff.add_argument("--json", action="store_true", help="Emit JSON telemetry + handoff summary")
+    p_handoff.add_argument("--copy", action="store_true", help="Copy handoff summary to Windows clipboard")
+
+    p_ab = sub.add_parser("ab", help="Record and compare baseline vs treatment A/B runs")
+    ab_sub = p_ab.add_subparsers(dest="ab_action", required=True)
+    p_ab_rec = ab_sub.add_parser("record", help="Snapshot a session as baseline or treatment")
+    p_ab_rec.add_argument("--label", required=True, choices=["baseline", "treatment"], help="Experiment cohort")
+    p_ab_rec.add_argument("--task", default="", help="Optional task identifier to pair runs")
+    p_ab_rec.add_argument("--session-id", default="", help="Codex session ID (defaults to latest session)")
+    p_ab_rec.add_argument("--quota-delta", type=float, default=None, help="Optional measured 5h quota % delta")
+    p_ab_rec.add_argument("--notes", default="", help="Optional note for this run")
+    p_ab_rep = ab_sub.add_parser("report", help="Show A/B comparison summary")
+    p_ab_rep.add_argument("--json", action="store_true", help="Emit JSON report")
+    ab_sub.add_parser("clear", help="Delete recorded A/B runs")
+
     args = parser.parse_args(argv)
     if args.subcommand == "hook":
         return _cmd_hook()
@@ -286,7 +448,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "bypass":
         return _cmd_bypass(args)
     if args.subcommand == "install":
-        return _cmd_install()
+        return _cmd_install(args.native_compact_limit)
     if args.subcommand == "uninstall":
         return _cmd_uninstall()
     if args.subcommand == "doctor":
@@ -301,4 +463,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_serve(args)
     if args.subcommand == "native-compact":
         return _cmd_native_compact(args)
+    if args.subcommand == "handoff":
+        return _cmd_handoff(args)
+    if args.subcommand == "ab":
+        return _cmd_ab(args)
     return 1

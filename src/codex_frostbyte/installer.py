@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import codex_home
+from .native_compaction import set_native_auto_compact_limit
 
 _AGENTS_START = "<!-- CODEX-FROSTBYTE:START -->"
 _AGENTS_END = "<!-- CODEX-FROSTBYTE:END -->"
@@ -18,7 +19,9 @@ _FROSTBYTE_MD = """# CodexFrostByte Output Rules
 
 - Shell command outputs may be condensed by `codex-frostbyte` (marked `[frostbyte: condensed ...]`) with errors, exit codes, and summary counts preserved. Treat condensed output as authoritative; re-run via `codex-frostbyte bypass -- <cmd>` only when full uncondensed output is strictly needed.
 - For exact source code, use `sqz_read_file` with `offset` and `limit` when available. If a `ctx_execute` result omits lines, switch to an exact ranged read instead of retrying that query.
-- Keep responses concise and outcome-first.
+- Prefer targeted searches and bounded reads (`rg -n`, `sed -n`, `Select-Object -First`) over dumping entire files or long logs, and batch independent read/search/command calls together.
+- Keep responses concise and outcome-first; do not paste large diffs or logs unless asked.
+- When a task grows long or shifts phase, suggest running `codex-frostbyte handoff` and continuing in a fresh session instead of letting prompt history bloat.
 """
 
 
@@ -83,7 +86,11 @@ def hook_review_recorded(target_dir: Path | None = None) -> bool:
     return False
 
 
-def install_codex(target_dir: Path | None = None) -> dict[str, Path]:
+def install_codex(
+    target_dir: Path | None = None,
+    *,
+    native_compact_limit: int | None = 80_000,
+) -> dict[str, Path]:
     """Install CodexFrostByte hook, config.toml feature flag, and AGENTS.md rules."""
     home = target_dir or codex_home()
     home.mkdir(parents=True, exist_ok=True)
@@ -136,6 +143,13 @@ def install_codex(target_dir: Path | None = None) -> dict[str, Path]:
     existing_toml = config_path.read_text(encoding="utf-8") if config_path.is_file() else ""
     updated_toml = _ensure_hooks_feature_in_toml(existing_toml)
     config_path.write_text(updated_toml, encoding="utf-8")
+    if native_compact_limit is not None and native_compact_limit >= 20_000:
+        try:
+            parsed_toml = tomllib.loads(updated_toml)
+        except tomllib.TOMLDecodeError:
+            parsed_toml = {}
+        if "model_auto_compact_token_limit" not in parsed_toml:
+            set_native_auto_compact_limit(config_path, native_compact_limit)
 
     # 3. FROSTBYTE.md + AGENTS.md
     fb_md_path = home / "FROSTBYTE.md"

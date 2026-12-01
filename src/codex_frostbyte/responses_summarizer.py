@@ -22,6 +22,12 @@ import re
 import tempfile
 from typing import Any
 
+from .content_filters import (
+    classify_tool_output,
+    condense_by_kind,
+    extract_command_from_args,
+)
+
 DEFAULT_TAIL_KEEP = 6
 DEFAULT_MIN_ITEMS = 12
 DEFAULT_MIN_CHARS = 16_000
@@ -32,6 +38,11 @@ DEFAULT_TEXT_THRESHOLD = 600
 DEFAULT_RESPONSE_BUDGET = 400
 DEFAULT_DELTA_OUTPUT_THRESHOLD = 3_000
 DEFAULT_DELTA_OUTPUT_BUDGET = 2_000
+DEFAULT_DELTA_FILE_THRESHOLD = 8_000
+DEFAULT_DELTA_FILE_BUDGET = 6_000
+DEFAULT_AUTO_COMPACT_MIN_ITEMS = 40
+DEFAULT_AUTO_COMPACT_MIN_CHARS = 140_000
+DEFAULT_AUTO_COMPACT_TAIL_KEEP = 8
 MAX_PREFIX_CACHE_BYTES = 8 * 1024 * 1024
 MAX_PERSISTED_PREFIXES = 16
 
@@ -129,17 +140,33 @@ def select_key_lines(text: str, budget: int) -> str:
     return out[:budget]
 
 
-def condense_tool_text(text: str, budget: int) -> str:
-    """Condense tool text without turning a JSON result into a broken fragment."""
+def condense_tool_text(
+    text: str,
+    budget: int,
+    *,
+    kind: str = "",
+    tool_name: str = "",
+    command: str = "",
+) -> str:
+    """Condense tool text using content-aware filters without breaking JSON results."""
     stripped = text.lstrip()
     if not stripped.startswith(("{", "[")):
-        return select_key_lines(text, budget)
+        out, _kind, _omitted = condense_by_kind(
+            text, budget, kind=kind, tool_name=tool_name, command=command
+        )
+        return out
     try:
         value = json.loads(text)
     except (ValueError, RecursionError):
-        return select_key_lines(text, budget)
+        out, _kind, _omitted = condense_by_kind(
+            text, budget, kind=kind, tool_name=tool_name, command=command
+        )
+        return out
     if not isinstance(value, (dict, list)):
-        return select_key_lines(text, budget)
+        out, _kind, _omitted = condense_by_kind(
+            text, budget, kind=kind, tool_name=tool_name, command=command
+        )
+        return out
 
     fields: list[tuple[dict[str, Any], str, str]] = []
     pending: list[tuple[Any, int]] = [(value, 0)]
@@ -168,7 +195,10 @@ def condense_tool_text(text: str, budget: int) -> str:
     field_budget = max(1, (budget - base) // len(fields))
     for _ in range(12):
         for node, key, original in fields:
-            node[key] = select_key_lines(original, field_budget)
+            out, _k, _o = condense_by_kind(
+                original, field_budget, kind=kind, tool_name=tool_name, command=command
+            )
+            node[key] = out
         condensed = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
         if len(condensed) <= budget:
             return condensed if len(condensed) < len(text) else text
@@ -176,6 +206,83 @@ def condense_tool_text(text: str, budget: int) -> str:
             break
         field_budget = max(1, field_budget // 2)
     return text
+
+
+class ToolCallTracker:
+    """Bounded LRU tracker mapping server-issued call_ids to tool metadata and pending status."""
+
+    def __init__(self, max_entries: int = 1024) -> None:
+        self.max_entries = max_entries
+        self._meta: OrderedDict[str, tuple[str, str, str]] = OrderedDict()
+        self._pending: set[str] = set()
+
+    def record_call(
+        self,
+        call_id: str,
+        name: str = "",
+        arguments: Any = "",
+        *,
+        pending: bool = True,
+    ) -> None:
+        if not call_id:
+            return
+        command = extract_command_from_args(name, arguments)
+        hint = classify_tool_output("", tool_name=name, command=command) if (name or command) else ""
+        if hint == "generic":
+            hint = ""
+        self._meta[call_id] = (name, command, hint)
+        self._meta.move_to_end(call_id)
+        if pending:
+            self._pending.add(call_id)
+        while len(self._meta) > self.max_entries:
+            evicted_id, _ = self._meta.popitem(last=False)
+            self._pending.discard(evicted_id)
+
+    def record_from_response_event(self, payload: dict[str, Any]) -> None:
+        if not isinstance(payload, dict):
+            return
+        ev_type = payload.get("type")
+        if ev_type in {"response.output_item.done", "response.output_item.added"}:
+            item = payload.get("item")
+            if isinstance(item, dict) and item.get("type") in {"function_call", "custom_tool_call"}:
+                cid = str(item.get("call_id") or "")
+                name = str(item.get("name") or "")
+                args = item.get("arguments") if "arguments" in item else item.get("input", "")
+                self.record_call(cid, name, args, pending=True)
+            return
+        if ev_type in {"response.completed", "response.done"} or (
+            not ev_type and isinstance(payload.get("output"), list)
+        ):
+            resp = payload.get("response") if isinstance(payload.get("response"), dict) else payload
+            output = resp.get("output") if isinstance(resp, dict) else None
+            if isinstance(output, list):
+                for item in output:
+                    if isinstance(item, dict) and item.get("type") in {"function_call", "custom_tool_call"}:
+                        cid = str(item.get("call_id") or "")
+                        name = str(item.get("name") or "")
+                        args = item.get("arguments") if "arguments" in item else item.get("input", "")
+                        self.record_call(cid, name, args, pending=True)
+
+    def record_from_input_items(self, items: list[Any]) -> None:
+        for item in items:
+            if isinstance(item, dict) and item.get("type") in {"function_call", "custom_tool_call"}:
+                cid = str(item.get("call_id") or "")
+                name = str(item.get("name") or "")
+                args = item.get("arguments") if "arguments" in item else item.get("input", "")
+                if cid and cid not in self._meta:
+                    self.record_call(cid, name, args, pending=False)
+
+    def lookup(self, call_id: str) -> tuple[str, str, str]:
+        return self._meta.get(call_id, ("", "", ""))
+
+    def is_pending(self, call_id: str) -> bool:
+        return bool(call_id) and call_id in self._pending
+
+    def mark_output_seen(self, call_id: str) -> None:
+        self._pending.discard(call_id)
+
+    def snapshot_metadata(self) -> dict[str, tuple[str, str, str]]:
+        return dict(self._meta)
 
 
 def _item_chars(item: Any) -> int:
@@ -255,6 +362,9 @@ def _condense_item(
     *,
     response_budget: int = DEFAULT_RESPONSE_BUDGET,
     text_threshold: int = DEFAULT_TEXT_THRESHOLD,
+    kind: str = "",
+    tool_name: str = "",
+    command: str = "",
 ) -> Any:
     if not isinstance(item, dict):
         return item
@@ -265,7 +375,9 @@ def _condense_item(
         out = item.get("output")
         if isinstance(out, str) and len(out) > response_budget:
             cloned = dict(item)
-            cloned["output"] = condense_tool_text(out, response_budget)
+            cloned["output"] = condense_tool_text(
+                out, response_budget, kind=kind, tool_name=tool_name, command=command
+            )
             return cloned
         if isinstance(out, list):
             text_parts = [p for p in out if isinstance(p, dict) and isinstance(p.get("text"), str)]
@@ -281,7 +393,9 @@ def _condense_item(
                 for p in out:
                     if isinstance(p, dict) and isinstance(p.get("text"), str) and len(p["text"]) > part_budget:
                         cp = dict(p)
-                        cp["text"] = condense_tool_text(p["text"], part_budget)
+                        cp["text"] = condense_tool_text(
+                            p["text"], part_budget, kind=kind, tool_name=tool_name, command=command
+                        )
                         new_parts.append(cp)
                         changed = True
                     else:
@@ -393,16 +507,52 @@ def summarize_responses_payload(
     }
 
 
+def _extract_inline_call_metadata(items: list[Any]) -> dict[str, tuple[str, str, str]]:
+    meta: dict[str, tuple[str, str, str]] = {}
+    for item in items:
+        if isinstance(item, dict) and item.get("type") in {"function_call", "custom_tool_call"}:
+            cid = str(item.get("call_id") or "")
+            if not cid:
+                continue
+            name = str(item.get("name") or "")
+            args = item.get("arguments") if "arguments" in item else item.get("input", "")
+            command = extract_command_from_args(name, args)
+            hint = classify_tool_output("", tool_name=name, command=command) if (name or command) else ""
+            if hint == "generic":
+                hint = ""
+            meta[cid] = (name, command, hint)
+    return meta
+
+
+def _output_text_sample(item: dict[str, Any]) -> tuple[str, int]:
+    out = item.get("output")
+    if isinstance(out, str):
+        return out, len(out)
+    if isinstance(out, list):
+        parts = [p["text"] for p in out if isinstance(p, dict) and isinstance(p.get("text"), str)]
+        joined = "\n".join(parts)
+        return joined, sum(len(p) for p in parts)
+    return "", 0
+
+
 def summarize_delta_payload(
     payload: dict[str, Any],
     *,
     output_threshold: int = DEFAULT_DELTA_OUTPUT_THRESHOLD,
     output_budget: int = DEFAULT_DELTA_OUTPUT_BUDGET,
+    call_metadata: dict[str, tuple[str, str, str]] | None = None,
+    only_call_ids: set[str] | None = None,
+    file_threshold: int = DEFAULT_DELTA_FILE_THRESHOLD,
+    file_budget: int = DEFAULT_DELTA_FILE_BUDGET,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Condense oversized new tool outputs in `previous_response_id` delta requests."""
     items = payload.get("input")
     if not isinstance(items, list) or not items:
         return payload, {"rewritten": False, "saved_chars": 0}
+
+    merged_meta = _extract_inline_call_metadata(items)
+    if call_metadata:
+        merged_meta.update(call_metadata)
 
     new_items: list[Any] = []
     any_changed = False
@@ -410,23 +560,26 @@ def summarize_delta_payload(
         if not isinstance(item, dict) or item.get("type") not in {"function_call_output", "custom_tool_call_output"}:
             new_items.append(item)
             continue
-        out = item.get("output")
-        if isinstance(out, str):
-            if len(out) > output_threshold:
-                new_items.append(_condense_item(item, response_budget=output_budget))
-                any_changed = True
-            else:
-                new_items.append(item)
-        elif isinstance(out, list):
-            total_text = sum(
-                len(p["text"]) for p in out if isinstance(p, dict) and isinstance(p.get("text"), str)
+        cid = str(item.get("call_id") or "")
+        if only_call_ids is not None and cid not in only_call_ids:
+            new_items.append(item)
+            continue
+        sample, total_len = _output_text_sample(item)
+        tool_name, command, hint = merged_meta.get(cid, ("", "", ""))
+        resolved_kind = classify_tool_output(sample, tool_name=tool_name, command=command, hint=hint)
+        thresh = file_threshold if resolved_kind == "file" else output_threshold
+        budget = file_budget if resolved_kind == "file" else output_budget
+
+        if total_len > thresh:
+            condensed = _condense_item(
+                item,
+                response_budget=budget,
+                kind=resolved_kind,
+                tool_name=tool_name,
+                command=command,
             )
-            if total_text > output_threshold:
-                condensed = _condense_item(item, response_budget=output_budget)
-                new_items.append(condensed)
-                any_changed = any_changed or (condensed is not item)
-            else:
-                new_items.append(item)
+            new_items.append(condensed)
+            any_changed = any_changed or (condensed is not item)
         else:
             new_items.append(item)
 
@@ -446,4 +599,248 @@ def summarize_delta_payload(
         "saved_chars": saved_chars,
         "original_chars": orig_chars,
         "condensed_chars": new_chars,
+    }
+
+
+def _extract_item_plain_text(item: dict[str, Any]) -> str:
+    content = item.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = [
+            p.get("text", "").strip()
+            for p in content
+            if isinstance(p, dict) and isinstance(p.get("text"), str) and p.get("text", "").strip()
+        ]
+        return "\n".join(parts).strip()
+    return ""
+
+
+def _build_epoch_digest(epoch_items: list[Any], raw_chars: int, max_chars: int = 4_000) -> str:
+    """Build a deterministic compact digest representing folded conversation turns."""
+    user_notes: list[str] = []
+    tool_actions: list[str] = []
+    error_notes: list[str] = []
+    assistant_notes: list[str] = []
+
+    for it in epoch_items:
+        if not isinstance(it, dict):
+            continue
+        itype = it.get("type")
+        if itype == "message":
+            role = str(it.get("role") or "")
+            txt = _extract_item_plain_text(it)
+            if not txt:
+                continue
+            snippet = _WS_RE.sub(" ", txt)[:220]
+            if role == "user":
+                if snippet.startswith("[FROSTBYTE_AUTO_COMPACT"):
+                    user_notes.append(txt[:600])
+                elif snippet not in user_notes:
+                    user_notes.append(snippet)
+            elif role == "assistant":
+                if snippet not in assistant_notes:
+                    assistant_notes.append(snippet)
+        elif itype in {"function_call", "custom_tool_call"}:
+            name = str(it.get("name") or "")
+            args = it.get("arguments") if "arguments" in it else it.get("input", "")
+            cmd = extract_command_from_args(name, args)
+            action = f"{name}: {cmd}" if cmd and cmd != name else (name or cmd)
+            if action and action not in tool_actions:
+                tool_actions.append(action[:160])
+        elif itype in {"function_call_output", "custom_tool_call_output"}:
+            sample, _ = _output_text_sample(it)
+            for ln in sample.splitlines():
+                if _ERROR_SIGNAL_RE.search(ln):
+                    clean_ln = _WS_RE.sub(" ", ln.strip())[:180]
+                    if clean_ln and clean_ln not in error_notes:
+                        error_notes.append(clean_ln)
+                        if len(error_notes) >= 6:
+                            break
+
+    sections = [
+        f"[FROSTBYTE_AUTO_COMPACT epoch_items={len(epoch_items)} raw_chars={raw_chars}]"
+    ]
+    if user_notes:
+        sections.append("User goals:\n" + "\n".join(f"- {u}" for u in user_notes[-5:]))
+    if tool_actions:
+        sections.append("Recent tool actions:\n" + "\n".join(f"- {a}" for a in tool_actions[-10:]))
+    if error_notes:
+        sections.append("Observed errors:\n" + "\n".join(f"- {e}" for e in error_notes[-5:]))
+    if assistant_notes:
+        sections.append("Assistant conclusions:\n" + "\n".join(f"- {a}" for a in assistant_notes[-4:]))
+
+    digest = "\n\n".join(sections)
+    if len(digest) > max_chars:
+        digest = digest[: max_chars - 24].rstrip() + "\n[digest trimmed]"
+    return digest
+
+
+def _safe_split_index(items: list[Any], sys_end: int, raw_split: int) -> int:
+    """Adjust split index backward so tool calls/outputs and preceding reasoning are never orphaned."""
+    split_k = max(sys_end, min(len(items), raw_split))
+    changed = True
+    while changed and split_k > sys_end:
+        changed = False
+        tail_output_cids = {
+            str(it.get("call_id") or "")
+            for it in items[split_k:]
+            if isinstance(it, dict)
+            and it.get("type") in {"function_call_output", "custom_tool_call_output"}
+            and it.get("call_id")
+        }
+        if tail_output_cids:
+            for idx in range(sys_end, split_k):
+                it = items[idx]
+                if (
+                    isinstance(it, dict)
+                    and it.get("type") in {"function_call", "custom_tool_call"}
+                    and str(it.get("call_id") or "") in tail_output_cids
+                ):
+                    split_k = idx
+                    changed = True
+                    break
+        if (
+            split_k > sys_end
+            and split_k < len(items)
+            and isinstance(items[split_k - 1], dict)
+            and items[split_k - 1].get("type") == "reasoning"
+        ):
+            split_k -= 1
+            changed = True
+    return split_k
+
+
+def compact_full_history_payload(
+    payload: dict[str, Any],
+    *,
+    store: FrozenPrefixStore | None = None,
+    min_items: int = DEFAULT_AUTO_COMPACT_MIN_ITEMS,
+    min_chars: int = DEFAULT_AUTO_COMPACT_MIN_CHARS,
+    tail_keep: int = DEFAULT_AUTO_COMPACT_TAIL_KEEP,
+    delta_threshold: int = DEFAULT_DELTA_OUTPUT_THRESHOLD,
+    delta_budget: int = DEFAULT_DELTA_OUTPUT_BUDGET,
+    file_threshold: int = DEFAULT_DELTA_FILE_THRESHOLD,
+    file_budget: int = DEFAULT_DELTA_FILE_BUDGET,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Preserve prompt cache across turns via content-aware filtering, breaking cache 1x at epoch threshold."""
+    items = payload.get("input")
+    if not isinstance(items, list) or not items:
+        return payload, {"rewritten": False, "saved_chars": 0, "auto_compacted": False}
+
+    total_chars = sum(_item_chars(it) for it in items)
+    hashes = _chain_hashes(items)
+    active_store = store or FrozenPrefixStore()
+
+    best_k = 0
+    best_prefix: list[Any] | None = None
+    for k in range(len(items), 0, -1):
+        hit = active_store.get(hashes[k - 1] + ":epoch")
+        if hit is not None:
+            best_k = k
+            best_prefix = hit
+            break
+
+    call_meta = _extract_inline_call_metadata(items)
+
+    def _condense_suffix_item(it: Any) -> Any:
+        if not isinstance(it, dict) or it.get("type") not in {"function_call_output", "custom_tool_call_output"}:
+            return it
+        cid = str(it.get("call_id") or "")
+        sample, total_len = _output_text_sample(it)
+        t_name, cmd, hint = call_meta.get(cid, ("", "", ""))
+        resolved = classify_tool_output(sample, tool_name=t_name, command=cmd, hint=hint)
+        thresh = file_threshold if resolved == "file" else delta_threshold
+        budget = file_budget if resolved == "file" else delta_budget
+        if total_len <= thresh:
+            return it
+        return _condense_item(
+            it,
+            response_budget=budget,
+            kind=resolved,
+            tool_name=t_name,
+            command=cmd,
+        )
+
+    suffix = items[best_k:]
+    condensed_suffix = [_condense_suffix_item(it) for it in suffix]
+    suffix_chars = sum(_item_chars(it) for it in condensed_suffix)
+
+    # Below epoch threshold: preserve prefix byte-identically for prompt cache hits
+    if len(suffix) < min_items and suffix_chars < min_chars:
+        final_items = (best_prefix or []) + condensed_suffix
+        new_chars = sum(_item_chars(it) for it in final_items)
+        saved_chars = max(0, total_chars - new_chars)
+        if saved_chars == 0:
+            return payload, {"rewritten": False, "saved_chars": 0, "auto_compacted": False}
+        out_payload = dict(payload)
+        out_payload["input"] = final_items
+        return out_payload, {
+            "rewritten": True,
+            "auto_compacted": False,
+            "saved_chars": saved_chars,
+            "original_chars": total_chars,
+            "condensed_chars": new_chars,
+            "frozen_k": best_k,
+        }
+
+    # At/above threshold: intentionally break cache 1x and freeze compact epoch prefix
+    sys_end = 0
+    while sys_end < len(items):
+        it = items[sys_end]
+        if isinstance(it, dict) and it.get("type") == "message" and it.get("role") in {"system", "developer"}:
+            sys_end += 1
+        else:
+            break
+
+    raw_split = max(sys_end, len(items) - tail_keep)
+    split_k = _safe_split_index(items, sys_end, raw_split)
+
+    if split_k <= sys_end or split_k <= best_k:
+        final_items = (best_prefix or []) + condensed_suffix
+        new_chars = sum(_item_chars(it) for it in final_items)
+        saved_chars = max(0, total_chars - new_chars)
+        if saved_chars == 0:
+            return payload, {"rewritten": False, "saved_chars": 0, "auto_compacted": False}
+        out_payload = dict(payload)
+        out_payload["input"] = final_items
+        return out_payload, {
+            "rewritten": True,
+            "auto_compacted": False,
+            "saved_chars": saved_chars,
+            "original_chars": total_chars,
+            "condensed_chars": new_chars,
+            "frozen_k": best_k,
+        }
+
+    if best_prefix is not None and best_k > sys_end:
+        epoch_source = best_prefix[sys_end:] + items[best_k:split_k]
+    else:
+        epoch_source = items[sys_end:split_k]
+    epoch_raw_chars = sum(_item_chars(it) for it in epoch_source)
+    digest_text = _build_epoch_digest(epoch_source, epoch_raw_chars)
+    digest_msg = {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": digest_text}],
+    }
+    new_prefix = list(items[:sys_end]) + [digest_msg]
+    active_store.put(hashes[split_k - 1] + ":epoch", new_prefix)
+
+    tail_items = [_condense_suffix_item(it) for it in items[split_k:]]
+    final_items = new_prefix + tail_items
+    new_chars = sum(_item_chars(it) for it in final_items)
+    saved_chars = max(0, total_chars - new_chars)
+    if saved_chars == 0:
+        return payload, {"rewritten": False, "saved_chars": 0, "auto_compacted": False}
+
+    out_payload = dict(payload)
+    out_payload["input"] = final_items
+    return out_payload, {
+        "rewritten": True,
+        "auto_compacted": True,
+        "saved_chars": saved_chars,
+        "original_chars": total_chars,
+        "condensed_chars": new_chars,
+        "frozen_k": split_k,
     }

@@ -17,6 +17,8 @@ from codex_frostbyte.config import Config
 from codex_frostbyte.ledger import record_mitm_activity, record_saving
 from codex_frostbyte.responses_summarizer import (
     FrozenPrefixStore,
+    ToolCallTracker,
+    compact_full_history_payload,
     summarize_delta_payload,
     summarize_responses_payload,
 )
@@ -25,6 +27,7 @@ _CFG = Config.from_env()
 _STORE = FrozenPrefixStore(
     path=_CFG.cache_dir / "frozen-prefixes.json" if _CFG.cache_enabled else None,
 )
+_TRACKER = ToolCallTracker()
 
 
 def _with_stable_prompt_cache_key(payload: dict[str, Any], cfg: Config) -> dict[str, Any] | None:
@@ -83,26 +86,56 @@ def _handle_responses_request_payload(
     *,
     cfg: Config | None = None,
     store: FrozenPrefixStore | None = None,
+    tracker: ToolCallTracker | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Process a Responses API request payload, condensing old turns if eligible."""
     active_cfg = cfg or _CFG
     active_store = store or _STORE
+    active_tracker = tracker or _TRACKER
     items = payload.get("input")
     if not isinstance(items, list):
         return None, {"rewritten": False}
 
+    active_tracker.record_from_input_items(items)
+
     if payload.get("previous_response_id"):
+        call_meta = active_tracker.snapshot_metadata()
+        pending_ids = {
+            str(it.get("call_id") or "")
+            for it in items
+            if isinstance(it, dict)
+            and it.get("type") in {"function_call_output", "custom_tool_call_output"}
+            and active_tracker.is_pending(str(it.get("call_id") or ""))
+        }
         batch_payload, batch_stats = (payload, {"rewritten": False})
         if active_cfg.rewrite_cached_history:
             batch_payload, batch_stats = summarize_responses_payload(
                 payload, store=active_store, tool_outputs_only=True
             )
-        # A multi-item delta may include cached history. Only a single item is
-        # known to be newly supplied without tracking the server-side timeline.
+        # Only condense multi-item deltas when rewrite_cached_history is on or tracker
+        # confirmed the call_ids as newly returned from the server.
         if len(items) == 1 or active_cfg.rewrite_cached_history:
-            new_payload, delta_stats = summarize_delta_payload(batch_payload)
+            new_payload, delta_stats = summarize_delta_payload(
+                batch_payload,
+                call_metadata=call_meta,
+                file_threshold=active_cfg.delta_file_threshold,
+                file_budget=active_cfg.delta_file_budget,
+            )
+        elif pending_ids:
+            new_payload, delta_stats = summarize_delta_payload(
+                batch_payload,
+                call_metadata=call_meta,
+                only_call_ids=pending_ids,
+                file_threshold=active_cfg.delta_file_threshold,
+                file_budget=active_cfg.delta_file_budget,
+            )
         else:
             new_payload, delta_stats = batch_payload, {"rewritten": False}
+
+        for it in items:
+            if isinstance(it, dict) and it.get("type") in {"function_call_output", "custom_tool_call_output"}:
+                active_tracker.mark_output_seen(str(it.get("call_id") or ""))
+
         if batch_stats.get("rewritten") or delta_stats.get("rewritten"):
             serialized = json.dumps(new_payload, ensure_ascii=False)
             new_bytes = len(serialized.encode("utf-8"))
@@ -134,11 +167,22 @@ def _handle_responses_request_payload(
 
     if not active_cfg.rewrite_cached_history:
         new_payload, stats = payload, {"rewritten": False, "saved_chars": 0}
+    elif active_cfg.auto_compact_enabled:
+        new_payload, stats = compact_full_history_payload(
+            payload,
+            store=active_store,
+            min_items=active_cfg.auto_compact_min_items,
+            min_chars=active_cfg.auto_compact_min_chars,
+            tail_keep=active_cfg.auto_compact_tail_keep,
+            file_threshold=active_cfg.delta_file_threshold,
+            file_budget=active_cfg.delta_file_budget,
+        )
     else:
         new_payload, stats = summarize_responses_payload(payload, store=active_store)
     if stats.get("rewritten"):
         serialized = json.dumps(new_payload, ensure_ascii=False)
         new_bytes = len(serialized.encode("utf-8"))
+        status_label = "auto-compacted" if stats.get("auto_compacted") else "condensed"
         record_saving(
             active_cfg.ledger_path,
             source=source,
@@ -147,7 +191,7 @@ def _handle_responses_request_payload(
             condensed_bytes=new_bytes,
             rewritten=True,
             input_items=len(items),
-            status="condensed",
+            status=status_label,
         )
         return new_payload, stats
 
@@ -264,6 +308,7 @@ def response(flow: Any) -> None:
         try:
             payload = json.loads(stripped)
             if isinstance(payload, dict):
+                _TRACKER.record_from_response_event(payload)
                 _record_usage_from_event(payload, url, "mitm_usage")
                 return
         except json.JSONDecodeError:
@@ -281,6 +326,7 @@ def response(flow: Any) -> None:
         except json.JSONDecodeError:
             continue
         if isinstance(payload, dict):
+            _TRACKER.record_from_response_event(payload)
             _record_usage_from_event(payload, url, "mitm_usage")
 
 
@@ -323,4 +369,5 @@ def websocket_message(flow: Any) -> None:
             if outbound is not None or new_payload is not None:
                 msg.content = json.dumps(outbound or new_payload, ensure_ascii=False).encode("utf-8")
     else:
+        _TRACKER.record_from_response_event(payload)
         _record_usage_from_event(payload, url, "mitm_usage")

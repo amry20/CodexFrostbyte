@@ -7,6 +7,14 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from .content_filters import (
+    classify_tool_output,
+    filter_diff_output,
+    filter_file_output,
+    filter_log_output,
+    filter_search_output,
+)
+
 # CSI, OSC, and 2-byte ESC sequences
 _ANSI_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]"
@@ -279,14 +287,55 @@ def _try_summarize_json_or_jsonl(text: str) -> tuple[list[str], str] | None:
     return None
 
 
-def _select_head_signal_tail(lines: list[str], budget_bytes: int) -> tuple[list[str], int]:
-    """Keep head, high-signal lines, and tail within budget_bytes."""
+_SEARCH_CMD_RE = re.compile(
+    r"(?i)(?:^|[;&|]\s*)(?:rg|grep|ag|ack|fd|find|tree|ls|dir|gci|get-childitem|select-string)\b"
+)
+_LOG_CMD_RE = re.compile(
+    r"(?i)(?:^|[;&|]\s*)(?:pytest|python\s+-m\s+pytest|unittest|npm\s+test|pnpm\s+test|yarn\s+test|"
+    r"cargo\s+test|go\s+test|jest|vitest|git\s+(?:log|diff|show|status)|docker\s+logs|kubectl\s+logs|tail)\b"
+)
+_FILE_CMD_RE = re.compile(
+    r"(?i)(?:^|[;&|]\s*)(?:cat|type|head|gc|get-content|bat|nl|sed\s+-n)\b"
+)
+
+
+def resolve_command_caps(
+    command: str,
+    *,
+    max_bytes: int = 4096,
+    max_lines: int = 60,
+    search_max_bytes: int = 2048,
+    log_max_bytes: int = 2560,
+    file_max_bytes: int = 2560,
+) -> tuple[int, int, str]:
+    """Return stricter (max_bytes, max_lines, category) caps for noisy command classes."""
+    cmd = (command or "").strip()
+    if not cmd:
+        return max_bytes, max_lines, "default"
+    if _SEARCH_CMD_RE.search(cmd):
+        return min(max_bytes, search_max_bytes), min(max_lines, 45), "search"
+    if _LOG_CMD_RE.search(cmd):
+        return min(max_bytes, log_max_bytes), max_lines, "log"
+    if _FILE_CMD_RE.search(cmd):
+        return min(max_bytes, file_max_bytes), min(max_lines, 50), "file"
+    return max_bytes, max_lines, "default"
+
+
+def _select_head_signal_tail(
+    lines: list[str],
+    budget_bytes: int,
+    max_lines: int | None = None,
+) -> tuple[list[str], int]:
+    """Keep head, high-signal lines, and tail within budget_bytes and optional max_lines."""
     n = len(lines)
     if n == 0:
         return [], 0
 
     head_count = min(n, min(20, max(5, n // 5)))
     tail_count = min(n, min(30, max(8, n // 4)))
+    if max_lines is not None and max_lines > 0:
+        head_count = min(head_count, max(3, max_lines // 3))
+        tail_count = min(tail_count, max(5, max_lines // 2))
 
     selected: set[int] = set(range(0, head_count))
     selected.update(range(max(0, n - tail_count), n))
@@ -295,7 +344,10 @@ def _select_head_signal_tail(lines: list[str], budget_bytes: int) -> tuple[list[
     signal_indices = [
         idx for idx in range(head_count, max(head_count, n - tail_count)) if _SIGNAL_RE.search(lines[idx])
     ]
-    for idx in signal_indices[:40]:
+    signal_cap = 40
+    if max_lines is not None and max_lines > 0:
+        signal_cap = max(0, min(40, max_lines - len(selected) - 2))
+    for idx in signal_indices[:signal_cap]:
         selected.add(idx)
 
     def _render(indices: set[int]) -> tuple[list[str], int]:
@@ -314,16 +366,19 @@ def _select_head_signal_tail(lines: list[str], budget_bytes: int) -> tuple[list[
 
     rendered, omitted = _render(selected)
     total_bytes = len("\n".join(rendered).encode("utf-8"))
-    if total_bytes <= budget_bytes:
+    over_lines = max_lines is not None and max_lines > 0 and len(rendered) > max_lines
+    if total_bytes <= budget_bytes and not over_lines:
         return rendered, omitted
 
-    # Progressively trim non-signal middle/head/tail lines until within budget_bytes
+    # Progressively trim non-signal middle/head/tail lines until within budget_bytes and max_lines
     head_idx = list(range(0, head_count))
     tail_idx = list(range(max(0, n - tail_count), n))
-    sig_set = set(signal_indices[:40])
+    sig_set = set(signal_indices[:signal_cap])
 
     # Shrink head from the end and tail from the start, keeping at least 3 head & 5 tail
-    while total_bytes > budget_bytes and (len(head_idx) > 3 or len(tail_idx) > 5):
+    while (total_bytes > budget_bytes or (max_lines is not None and max_lines > 0 and len(rendered) > max_lines)) and (
+        len(head_idx) > 3 or len(tail_idx) > 5
+    ):
         if len(head_idx) > 3:
             removed = head_idx.pop()
             if removed not in sig_set and removed not in tail_idx:
@@ -335,14 +390,27 @@ def _select_head_signal_tail(lines: list[str], budget_bytes: int) -> tuple[list[
         rendered, omitted = _render(selected)
         total_bytes = len("\n".join(rendered).encode("utf-8"))
 
-    # If still over budget (e.g. many or very long signal lines), drop earlier signals
-    if total_bytes > budget_bytes and sig_set:
+    # If still over budget/lines (e.g. many or very long signal lines), drop earlier signals
+    if (total_bytes > budget_bytes or (max_lines is not None and max_lines > 0 and len(rendered) > max_lines)) and sig_set:
         for idx in list(sorted(sig_set)):
             selected.discard(idx)
             rendered, omitted = _render(selected)
             total_bytes = len("\n".join(rendered).encode("utf-8"))
-            if total_bytes <= budget_bytes:
+            if total_bytes <= budget_bytes and (
+                max_lines is None or max_lines <= 0 or len(rendered) <= max_lines
+            ):
                 break
+
+    # Final hard line clamp if still over max_lines
+    if max_lines is not None and max_lines > 0 and len(rendered) > max_lines:
+        keep_head = max(2, max_lines // 3)
+        keep_tail = max(2, max_lines - keep_head - 1)
+        head_part = rendered[:keep_head]
+        tail_part = rendered[-keep_tail:] if keep_tail > 0 else []
+        dropped = len(rendered) - len(head_part) - len(tail_part)
+        rendered = head_part + [f"… {dropped} lines omitted …"] + tail_part
+        omitted += dropped
+        total_bytes = len("\n".join(rendered).encode("utf-8"))
 
     # Final hard character clamp on individual lines if still oversized
     if total_bytes > budget_bytes:
@@ -380,7 +448,14 @@ def _format_with_header(body: str, raw_bytes: int) -> tuple[str, int, int]:
     return full, out_bytes, est_saved
 
 
-def condense(text: str, max_bytes: int = 4096) -> CondenseResult:
+def condense(
+    text: str,
+    max_bytes: int = 4096,
+    *,
+    max_lines: int | None = None,
+    kind: str = "",
+    command: str = "",
+) -> CondenseResult:
     """Condense raw tool/command text deterministically while preserving signals."""
     raw_bytes = len(text.encode("utf-8"))
     raw_lines_list = text.splitlines()
@@ -403,9 +478,10 @@ def condense(text: str, max_bytes: int = 4096) -> CondenseResult:
     cleaned_lines = _collapse_whitespace_and_dedup(cleaned.split("\n"))
     cleaned_body = "\n".join(cleaned_lines)
     cleaned_bytes = len(cleaned_body.encode("utf-8"))
+    exceeds_lines = max_lines is not None and max_lines > 0 and len(cleaned_lines) > max_lines
 
     # Passthrough when already compact and nothing significant changed
-    if raw_bytes <= max_bytes and cleaned_bytes >= raw_bytes - 32:
+    if raw_bytes <= max_bytes and not exceeds_lines and cleaned_bytes >= raw_bytes - 32:
         return CondenseResult(
             text=text,
             raw_bytes=raw_bytes,
@@ -433,16 +509,42 @@ def condense(text: str, max_bytes: int = 4096) -> CondenseResult:
     candidate_body = "\n".join(candidate_lines)
     header_reserve = 80
     body_budget = max(128, max_bytes - header_reserve)
+    body_line_cap = max(6, max_lines - 1) if (max_lines is not None and max_lines > 0) else None
 
-    if len(candidate_body.encode("utf-8")) > body_budget:
-        truncated_lines, trunc_omitted = _select_head_signal_tail(candidate_lines, body_budget)
-        candidate_body = "\n".join(truncated_lines)
-        if strategy in {"clean", "head_tail"}:
-            strategy = "head_tail"
-            omitted = max(omitted, trunc_omitted)
+    if len(candidate_body.encode("utf-8")) > body_budget or (
+        body_line_cap is not None and len(candidate_lines) > body_line_cap
+    ):
+        resolved_kind = (
+            kind
+            if kind in {"diff", "search", "log", "file"}
+            else classify_tool_output(cleaned, command=command)
+        )
+        if strategy in {"clean", "head_tail"} and resolved_kind in {"log", "file", "search", "diff"}:
+            if resolved_kind == "log":
+                candidate_body, omitted = filter_log_output(cleaned, body_budget, max_lines=body_line_cap)
+                strategy = "log_filter"
+            elif resolved_kind == "file":
+                candidate_body, omitted = filter_file_output(cleaned, body_budget, max_lines=body_line_cap)
+                strategy = "file_outline"
+            elif resolved_kind == "search":
+                candidate_body, omitted = filter_search_output(cleaned, body_budget, max_lines=body_line_cap)
+                strategy = "search_grouped"
+            else:
+                candidate_body, omitted = filter_diff_output(cleaned, body_budget, max_lines=body_line_cap)
+                strategy = "diff_filter"
         else:
-            strategy = f"{strategy}+head_tail"
-            omitted = max(omitted, trunc_omitted)
+            truncated_lines, trunc_omitted = _select_head_signal_tail(
+                candidate_lines,
+                body_budget,
+                max_lines=body_line_cap,
+            )
+            candidate_body = "\n".join(truncated_lines)
+            if strategy in {"clean", "head_tail"}:
+                strategy = "head_tail"
+                omitted = max(omitted, trunc_omitted)
+            else:
+                strategy = f"{strategy}+head_tail"
+                omitted = max(omitted, trunc_omitted)
 
     final_text, out_bytes, est_saved = _format_with_header(candidate_body, raw_bytes)
     if out_bytes >= raw_bytes:

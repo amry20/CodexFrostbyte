@@ -13,6 +13,8 @@ from typing import Any
 
 from . import __version__
 from .config import Config, codex_home
+from .experiments import summarize_experiments
+from .handoff import build_handoff_summary, find_latest_session, read_session_telemetry
 from .ledger import read_mitm_activity, summarize_ledger
 from .installer import hook_review_recorded
 
@@ -37,6 +39,7 @@ def collect_stats(config: Config, mitm_port: int = 8083) -> dict[str, Any]:
     cache_hits = 0
     mitm_requests = 0
     mitm_rewritten = 0
+    mitm_auto_compacts = 0
     prompt_tokens = 0
     cached_tokens = 0
     output_tokens = 0
@@ -59,6 +62,8 @@ def collect_stats(config: Config, mitm_port: int = 8083) -> dict[str, Any]:
                 mitm_requests += 1
                 if ev.get("rewritten") is True:
                     mitm_rewritten += 1
+                if ev.get("status") == "auto-compacted":
+                    mitm_auto_compacts += 1
             prompt_tokens += int(ev.get("prompt_tokens") or 0)
             cached_tokens += int(ev.get("cached_tokens") or 0)
             output_tokens += int(ev.get("output_tokens") or 0)
@@ -87,6 +92,7 @@ def collect_stats(config: Config, mitm_port: int = 8083) -> dict[str, Any]:
         "mitm_tokens_saved": mitm_saved,
         "mitm_requests": mitm_requests,
         "mitm_rewritten": mitm_rewritten,
+        "mitm_auto_compacts": mitm_auto_compacts,
         "prompt_tokens": prompt_tokens,
         "cached_tokens": cached_tokens,
         "uncached_tokens": max(0, prompt_tokens - cached_tokens),
@@ -101,6 +107,48 @@ def collect_stats(config: Config, mitm_port: int = 8083) -> dict[str, Any]:
         "mitm_last_seen_age_s": last_seen_age_s,
         "mitm_last_endpoint": last_endpoint,
         "recent": recent,
+    }
+
+
+def _collect_session_snapshot() -> dict[str, Any]:
+    """Read latest Codex session telemetry safely for dashboard display."""
+    empty = {
+        "session_id": "",
+        "compactions": 0,
+        "reread_count": 0,
+        "input_tokens": 0,
+        "cached_input_tokens": 0,
+        "uncached_input_tokens": 0,
+        "output_tokens": 0,
+        "cache_hit_pct": 0.0,
+        "primary_used_percent": None,
+        "secondary_used_percent": None,
+    }
+    try:
+        session_path = find_latest_session()
+        if session_path is None:
+            return empty
+        tel = read_session_telemetry(session_path)
+    except Exception:
+        return empty
+    usage = tel.get("total_token_usage") or {}
+    in_tok = int(usage.get("input_tokens") or 0)
+    cached_tok = int(usage.get("cached_input_tokens") or 0)
+    out_tok = int(usage.get("output_tokens") or 0)
+    rl = tel.get("rate_limits") or {}
+    primary = rl.get("primary") if isinstance(rl, dict) else {}
+    secondary = rl.get("secondary") if isinstance(rl, dict) else {}
+    return {
+        "session_id": str(tel.get("session_id") or ""),
+        "compactions": int(tel.get("compactions") or 0),
+        "reread_count": int(tel.get("reread_count") or 0),
+        "input_tokens": in_tok,
+        "cached_input_tokens": cached_tok,
+        "uncached_input_tokens": max(0, in_tok - cached_tok),
+        "output_tokens": out_tok,
+        "cache_hit_pct": round((cached_tok / in_tok) * 100.0, 1) if in_tok > 0 else 0.0,
+        "primary_used_percent": primary.get("used_percent") if isinstance(primary, dict) else None,
+        "secondary_used_percent": secondary.get("used_percent") if isinstance(secondary, dict) else None,
     }
 
 
@@ -224,6 +272,7 @@ def collect_metrics(config: Config, mitm_port: int = 8083) -> dict[str, Any]:
             "bytes_saved": max(0, mitm_raw - mitm_out),
             "est_tokens_saved": stats["mitm_tokens_saved"],
             "requests": mitm_requests, "rewrites": mitm_rewrites,
+            "auto_compacts": stats["mitm_auto_compacts"],
             "responses_seen": stats["mitm_responses_requests"],
             "host_requests": stats["mitm_codex_requests"],
             "recent": recent_mitm,
@@ -233,6 +282,8 @@ def collect_metrics(config: Config, mitm_port: int = 8083) -> dict[str, Any]:
             ],
             "output_usage": usage,
         },
+        "session": _collect_session_snapshot(),
+        "experiments": summarize_experiments(config.ledger_path),
     }
 
 
@@ -266,6 +317,21 @@ def make_handler(config: Config, mitm_port: int = 8083) -> type[BaseHTTPRequestH
                 return
             if path == "/api/metrics":
                 payload = json.dumps(collect_metrics(config, mitm_port=mitm_port)).encode("utf-8")
+                self._send(HTTPStatus.OK, "application/json; charset=utf-8", payload)
+                return
+            if path == "/api/experiments":
+                payload = json.dumps(summarize_experiments(config.ledger_path)).encode("utf-8")
+                self._send(HTTPStatus.OK, "application/json; charset=utf-8", payload)
+                return
+            if path == "/api/handoff":
+                session_path = find_latest_session()
+                summary = build_handoff_summary(session_path) if session_path else ""
+                payload = json.dumps(
+                    {
+                        "session_path": str(session_path) if session_path else "",
+                        "summary": summary,
+                    }
+                ).encode("utf-8")
                 self._send(HTTPStatus.OK, "application/json; charset=utf-8", payload)
                 return
             self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"Not found")
