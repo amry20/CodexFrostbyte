@@ -22,12 +22,12 @@ import re
 import tempfile
 from typing import Any
 
-DEFAULT_TAIL_KEEP = 12
-DEFAULT_MIN_ITEMS = 20
-DEFAULT_MIN_CHARS = 24_000
-DEFAULT_EXTEND_MIN = 12
-DEFAULT_EXTEND_MIN_CHARS = 36_000
-DEFAULT_EXTEND_FORCE_CHARS = 64_000
+DEFAULT_TAIL_KEEP = 6
+DEFAULT_MIN_ITEMS = 12
+DEFAULT_MIN_CHARS = 16_000
+DEFAULT_EXTEND_MIN = 6
+DEFAULT_EXTEND_MIN_CHARS = 12_000
+DEFAULT_EXTEND_FORCE_CHARS = 24_000
 DEFAULT_TEXT_THRESHOLD = 600
 DEFAULT_RESPONSE_BUDGET = 400
 DEFAULT_DELTA_OUTPUT_THRESHOLD = 3_000
@@ -151,7 +151,7 @@ def condense_tool_text(text: str, budget: int) -> str:
             return text
         if isinstance(node, dict):
             for key, child in node.items():
-                if key in {"text", "output"} and isinstance(child, str):
+                if key in {"text", "output", "stdout", "stderr", "content", "result", "diff", "body"} and isinstance(child, str):
                     fields.append((node, key, child))
                 elif isinstance(child, (dict, list)):
                     pending.append((child, depth + 1))
