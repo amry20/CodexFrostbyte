@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -28,6 +29,59 @@ _STORE = FrozenPrefixStore(
     path=_CFG.cache_dir / "frozen-prefixes.json" if _CFG.cache_enabled else None,
 )
 _TRACKER = ToolCallTracker()
+_FLOW_SESSION_IDS: OrderedDict[int, str] = OrderedDict()
+
+
+def _remember_flow_session(flow: Any, session_id: str) -> None:
+    if flow is None or not session_id:
+        return
+    fid = id(flow)
+    _FLOW_SESSION_IDS[fid] = session_id
+    _FLOW_SESSION_IDS.move_to_end(fid)
+    while len(_FLOW_SESSION_IDS) > 512:
+        _FLOW_SESSION_IDS.popitem(last=False)
+
+
+def _extract_session_id(flow: Any = None, payload: dict[str, Any] | None = None) -> str:
+    """Resolve Codex session_id from payload fields, request headers, or flow cache."""
+    if isinstance(payload, dict):
+        for key in ("prompt_cache_key", "session_id", "conversation_id"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                sid = val.strip()
+                if not sid.startswith("frostbyte-"):
+                    _remember_flow_session(flow, sid)
+                    return sid
+        meta = payload.get("metadata")
+        if isinstance(meta, dict):
+            for key in ("session_id", "conversation_id"):
+                val = meta.get(key)
+                if isinstance(val, str) and val.strip():
+                    sid = val.strip()
+                    _remember_flow_session(flow, sid)
+                    return sid
+        resp_obj = payload.get("response")
+        if isinstance(resp_obj, dict):
+            for key in ("prompt_cache_key", "session_id"):
+                val = resp_obj.get(key)
+                if isinstance(val, str) and val.strip() and not val.strip().startswith("frostbyte-"):
+                    sid = val.strip()
+                    _remember_flow_session(flow, sid)
+                    return sid
+
+    req = getattr(flow, "request", None) if flow is not None else None
+    headers = getattr(req, "headers", None) if req is not None else None
+    if headers is not None and hasattr(headers, "get"):
+        for hdr in ("session_id", "conversation_id", "x-codex-session-id", "x-session-id"):
+            val = headers.get(hdr)
+            if isinstance(val, str) and val.strip():
+                sid = val.strip()
+                _remember_flow_session(flow, sid)
+                return sid
+
+    if flow is not None:
+        return _FLOW_SESSION_IDS.get(id(flow), "")
+    return ""
 
 
 def _with_stable_prompt_cache_key(payload: dict[str, Any], cfg: Config) -> dict[str, Any] | None:
@@ -87,11 +141,13 @@ def _handle_responses_request_payload(
     cfg: Config | None = None,
     store: FrozenPrefixStore | None = None,
     tracker: ToolCallTracker | None = None,
+    session_id: str = "",
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Process a Responses API request payload, condensing old turns if eligible."""
     active_cfg = cfg or _CFG
     active_store = store or _STORE
     active_tracker = tracker or _TRACKER
+    resolved_sid = session_id or _extract_session_id(payload=payload)
     items = payload.get("input")
     if not isinstance(items, list):
         return None, {"rewritten": False}
@@ -148,6 +204,7 @@ def _handle_responses_request_payload(
                 rewritten=True,
                 input_items=len(items),
                 status="delta-batch-condensed" if batch_stats.get("rewritten") else "delta-condensed",
+                session_id=resolved_sid,
             )
             return new_payload, {
                 "rewritten": True,
@@ -162,6 +219,7 @@ def _handle_responses_request_payload(
             rewritten=False,
             input_items=len(items),
             status="delta-passthrough",
+            session_id=resolved_sid,
         )
         return None, {"rewritten": False}
 
@@ -192,6 +250,7 @@ def _handle_responses_request_payload(
             rewritten=True,
             input_items=len(items),
             status=status_label,
+            session_id=resolved_sid,
         )
         return new_payload, stats
 
@@ -204,6 +263,7 @@ def _handle_responses_request_payload(
         rewritten=False,
         input_items=len(items),
         status="passthrough",
+        session_id=resolved_sid,
     )
     return None, stats
 
@@ -214,6 +274,7 @@ def _record_usage_from_event(
     source: str,
     *,
     cfg: Config | None = None,
+    session_id: str = "",
 ) -> None:
     """Record server-reported prompt, cached, and output tokens from completion events."""
     active_cfg = cfg or _CFG
@@ -226,6 +287,7 @@ def _record_usage_from_event(
     if not isinstance(usage, dict):
         return
 
+    resolved_sid = session_id or _extract_session_id(payload=payload)
     prompt_toks = int(usage.get("input_tokens") or 0)
     details = usage.get("input_tokens_details") or {}
     cached_toks = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
@@ -249,6 +311,7 @@ def _record_usage_from_event(
             reasoning_tokens=reasoning_toks,
             model=str(resp_obj.get("model") or ""),
             status="usage",
+            session_id=resolved_sid,
         )
 
 
@@ -276,11 +339,13 @@ def request(flow: Any) -> None:
     if not isinstance(payload, dict) or "input" not in payload:
         return
 
+    session_id = _extract_session_id(flow, payload)
     new_payload, _stats = _handle_responses_request_payload(
         payload,
         len(raw.encode("utf-8")),
         url,
         "mitm_http",
+        session_id=session_id,
     )
     outbound = _with_server_compaction(new_payload or payload, _CFG, url=url)
     cache_outbound = _with_stable_prompt_cache_key(outbound or new_payload or payload, _CFG)
@@ -299,35 +364,39 @@ def response(flow: Any) -> None:
     url = getattr(req, "pretty_url", "") or getattr(req, "url", "")
     if not _is_codex_responses_url(url):
         return
-    raw = resp.get_text(strict=False)
-    if not raw:
-        return
+    session_id = _extract_session_id(flow)
+    try:
+        raw = resp.get_text(strict=False)
+        if not raw:
+            return
 
-    stripped = raw.lstrip()
-    if stripped.startswith("{"):
-        try:
-            payload = json.loads(stripped)
+        stripped = raw.lstrip()
+        if stripped.startswith("{"):
+            try:
+                payload = json.loads(stripped)
+                if isinstance(payload, dict):
+                    _TRACKER.record_from_response_event(payload)
+                    _record_usage_from_event(payload, url, "mitm_usage", session_id=session_id)
+                    return
+            except json.JSONDecodeError:
+                pass
+
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            data_part = line[5:].strip()
+            if not data_part or data_part == "[DONE]":
+                continue
+            try:
+                payload = json.loads(data_part)
+            except json.JSONDecodeError:
+                continue
             if isinstance(payload, dict):
                 _TRACKER.record_from_response_event(payload)
-                _record_usage_from_event(payload, url, "mitm_usage")
-                return
-        except json.JSONDecodeError:
-            pass
-
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line.startswith("data:"):
-            continue
-        data_part = line[5:].strip()
-        if not data_part or data_part == "[DONE]":
-            continue
-        try:
-            payload = json.loads(data_part)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(payload, dict):
-            _TRACKER.record_from_response_event(payload)
-            _record_usage_from_event(payload, url, "mitm_usage")
+                _record_usage_from_event(payload, url, "mitm_usage", session_id=session_id)
+    finally:
+        _FLOW_SESSION_IDS.pop(id(flow), None)
 
 
 def websocket_message(flow: Any) -> None:
@@ -356,6 +425,7 @@ def websocket_message(flow: Any) -> None:
     if not isinstance(payload, dict):
         return
 
+    session_id = _extract_session_id(flow, payload)
     if getattr(msg, "from_client", False):
         record_mitm_activity(_CFG.ledger_path, method="WS", url=url, is_responses=True)
         if payload.get("type") in {"response.create", "response.append"} or "input" in payload:
@@ -364,10 +434,17 @@ def websocket_message(flow: Any) -> None:
                 len(raw.encode("utf-8")),
                 url,
                 "mitm_ws",
+                session_id=session_id,
             )
             outbound = _with_server_compaction(new_payload or payload, _CFG, url=url)
-            if outbound is not None or new_payload is not None:
-                msg.content = json.dumps(outbound or new_payload, ensure_ascii=False).encode("utf-8")
+            cache_outbound = _with_stable_prompt_cache_key(outbound or new_payload or payload, _CFG)
+            if cache_outbound is not None or outbound is not None or new_payload is not None:
+                msg.content = json.dumps(cache_outbound or outbound or new_payload, ensure_ascii=False).encode("utf-8")
     else:
         _TRACKER.record_from_response_event(payload)
-        _record_usage_from_event(payload, url, "mitm_usage")
+        _record_usage_from_event(payload, url, "mitm_usage", session_id=session_id)
+
+
+def websocket_end(flow: Any) -> None:
+    """Release cached flow-to-session mapping when a WebSocket closes."""
+    _FLOW_SESSION_IDS.pop(id(flow), None)

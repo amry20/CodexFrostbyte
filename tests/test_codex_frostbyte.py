@@ -734,6 +734,128 @@ class TestDashboardDoctorSupervisor(unittest.TestCase):
         ):
             self.assertIsNone(pat.search(host), host)
 
+    def test_hook_bypass_matches_powershell_quoted_env(self) -> None:
+        from codex_frostbyte.hook import should_skip_command
+
+        self.assertTrue(should_skip_command("$env:FROSTBYTE_BYPASS='1'; codex exec --json \"hi\""))
+        self.assertTrue(should_skip_command('$env:FROSTBYTE_BYPASS="1"; pytest'))
+        self.assertTrue(should_skip_command("FROSTBYTE_BYPASS=true python app.py"))
+        self.assertFalse(should_skip_command("git diff -- src/app.py"))
+
+    def test_mitm_websocket_propagates_session_id_to_ledger_and_usage(self) -> None:
+        class _FakeReq:
+            pretty_url = "wss://chatgpt.com/backend-api/codex/responses"
+            url = pretty_url
+            headers = {"session_id": "sess-ws-42"}
+
+        class _FakeWsMsg:
+            def __init__(self, text_val: str, from_client: bool) -> None:
+                self.is_text = True
+                self.from_client = from_client
+                self.content = text_val.encode("utf-8")
+
+            @property
+            def text(self) -> str:
+                return self.content.decode("utf-8")
+
+        class _FakeWs:
+            def __init__(self) -> None:
+                self.messages: list[_FakeWsMsg] = []
+
+        class _FakeFlow:
+            def __init__(self) -> None:
+                self.request = _FakeReq()
+                self.websocket = _FakeWs()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "ledger.jsonl"
+            cfg = Config(ledger_path=ledger)
+            orig_cfg = mitm_addon._CFG
+            orig_store = mitm_addon._STORE
+            try:
+                mitm_addon._CFG = cfg
+                mitm_addon._STORE = FrozenPrefixStore()
+                flow = _FakeFlow()
+                flow.websocket.messages.append(
+                    _FakeWsMsg(
+                        json.dumps(
+                            {
+                                "type": "response.create",
+                                "prompt_cache_key": "sess-ws-42",
+                                "input": [{"type": "message", "role": "user", "content": "hi"}],
+                            }
+                        ),
+                        from_client=True,
+                    )
+                )
+                mitm_addon.websocket_message(flow)
+                flow.websocket.messages.append(
+                    _FakeWsMsg(
+                        json.dumps(
+                            {
+                                "type": "response.completed",
+                                "response": {
+                                    "model": "gpt-test",
+                                    "usage": {
+                                        "input_tokens": 500,
+                                        "input_tokens_details": {"cached_tokens": 400},
+                                        "output_tokens": 50,
+                                    },
+                                },
+                            }
+                        ),
+                        from_client=False,
+                    )
+                )
+                mitm_addon.websocket_message(flow)
+                mitm_addon.websocket_end(flow)
+            finally:
+                mitm_addon._CFG = orig_cfg
+                mitm_addon._STORE = orig_store
+
+            rows = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual([r["session_id"] for r in rows], ["sess-ws-42", "sess-ws-42"])
+            self.assertNotIn(id(flow), mitm_addon._FLOW_SESSION_IDS)
+
+    def test_condenser_git_diff_uses_diff_filter_and_ndjson_keeps_completion(self) -> None:
+        from codex_frostbyte.cache import is_idempotent_command
+        from codex_frostbyte.condenser import condense, resolve_command_caps
+
+        d_bytes, d_lines, d_cat = resolve_command_caps("git diff -- src/app.py")
+        self.assertEqual((d_bytes, d_lines, d_cat), (4096, 120, "diff"))
+        u_bytes, _u_lines, u_cat = resolve_command_caps("py -3.11 -m unittest discover -s tests -v")
+        self.assertEqual((u_bytes, u_cat), (2560, "log"))
+
+        self.assertFalse(is_idempotent_command("git status"))
+        self.assertFalse(is_idempotent_command("git diff -- src/app.py"))
+        self.assertFalse(is_idempotent_command("Get-Content NotesForCodex.md"))
+        self.assertTrue(is_idempotent_command("git --version"))
+
+        diff_lines = [
+            "diff --git a/src/app.py b/src/app.py",
+            "--- a/src/app.py",
+            "+++ b/src/app.py",
+            "@@ -1,5 +1,200 @@",
+        ] + [f"+    item_{i} = {i}," for i in range(180)]
+        diff_res = condense("\n".join(diff_lines), max_bytes=2500, max_lines=40, kind=d_cat, command="git diff -- src/app.py")
+        self.assertEqual(diff_res.strategy, "diff_filter")
+        self.assertNotIn("log lines omitted", diff_res.text)
+        self.assertIn("+    item_0 = 0,", diff_res.text)
+        self.assertIn("+    item_179 = 179,", diff_res.text)
+
+        ndjson_lines = [
+            json.dumps({"type": "thread.started", "thread_id": "t1"}),
+            *[json.dumps({"type": "item.started", "item": {"id": f"i{k}", "type": "command_execution"}}) for k in range(12)],
+            json.dumps({"type": "item.completed", "item": {"id": "i12", "type": "command_execution", "exit_code": 1, "aggregated_output": "tool failed"}}),
+            json.dumps({"type": "item.completed", "item": {"id": "i13", "type": "agent_message", "text": "Final answer OK"}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 10}}),
+            "2026-12-01T17:00:00Z WARN trailing notice",
+        ]
+        nd_res = condense("\n".join(ndjson_lines), max_bytes=900, max_lines=20, command="codex exec --json")
+        self.assertIn("Final answer OK", nd_res.text)
+        self.assertIn("turn.completed", nd_res.text)
+
 
 if __name__ == "__main__":
     unittest.main()

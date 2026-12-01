@@ -67,12 +67,13 @@ def _is_boilerplate(text: str) -> bool:
 
 def _extract_files_from_text(text: str, out: list[str], seen: set[str]) -> None:
     """Collect plausible workspace/code file paths from free text or patch blocks."""
-    for match in _PATCH_FILE_RE.findall(text):
+    normalized = text.replace("\\\\", "\\")
+    for match in _PATCH_FILE_RE.findall(normalized):
         path = match.strip().strip("\"'`")
         if path and path not in seen:
             seen.add(path)
             out.append(path)
-    for match in _FILE_PATH_RE.findall(text):
+    for match in _FILE_PATH_RE.findall(normalized):
         path = match.strip().rstrip(".,:;)")
         if not path or "://" in path or path.startswith("http"):
             continue
@@ -153,6 +154,7 @@ def read_session_telemetry(session_path: Path) -> dict[str, Any]:
     seen_files: set[str] = set()
     read_counts: dict[str, int] = {}
     compactions = 0
+    pending_compacted = 0
     token_usage: dict[str, int] = {}
     rate_limits: dict[str, Any] = {}
 
@@ -194,12 +196,16 @@ def read_session_telemetry(session_path: Path) -> dict[str, Any]:
 
             if rec_type == "compacted":
                 compactions += 1
+                pending_compacted += 1
                 continue
 
             if rec_type == "event_msg":
                 ev_type = payload.get("type")
                 if ev_type == "context_compacted":
-                    compactions += 1
+                    if pending_compacted > 0:
+                        pending_compacted -= 1
+                    else:
+                        compactions += 1
                 elif ev_type == "token_count":
                     info = payload.get("info")
                     if isinstance(info, dict):

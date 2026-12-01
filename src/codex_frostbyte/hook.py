@@ -25,7 +25,8 @@ _SKIP_CMD_RE = re.compile(
 )
 
 _INTERACTIVE_FLAG_RE = re.compile(
-    r"(?i)(?:\btail\s+.*-f\b|\bGet-Content\s+.*-Wait\b|\bdocker\s+(?:run|exec)\s+.*-[a-z]*i[a-z]*\b|\bFROSTBYTE_BYPASS\s*=\s*1\b)"
+    r"(?i)(?:\btail\s+.*-f\b|\bGet-Content\s+.*-Wait\b|\bdocker\s+(?:run|exec)\s+.*-[a-z]*i[a-z]*\b|"
+    r"(?:\$env:)?\bFROSTBYTE_BYPASS\s*=\s*['\"]?(?:1|true|yes)['\"]?)"
 )
 
 

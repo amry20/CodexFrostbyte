@@ -35,8 +35,9 @@ _CMD_SEARCH_RE = re.compile(
     r"(?i)(?:^|[;&|]\s*)(?:rg|grep|ag|ack|fd|find|tree|ls|dir|gci|get-childitem|select-string)\b"
 )
 _CMD_LOG_RE = re.compile(
-    r"(?i)(?:^|[;&|]\s*)(?:pytest|python\s+-m\s+pytest|unittest|npm\s+test|pnpm\s+test|yarn\s+test|"
-    r"cargo\s+test|go\s+test|jest|vitest|git\s+(?:log|status)|docker\s+logs|kubectl\s+logs|tail)\b"
+    r"(?i)(?:^|[;&|]\s*)(?:pytest|(?:python(?:\d+(?:\.\d+)*)?|py(?:\s+-\d+(?:\.\d+)*)?)\s+-m\s+(?:pytest|unittest)|"
+    r"unittest|npm\s+test|pnpm\s+test|yarn\s+test|cargo\s+test|go\s+test|jest|vitest|"
+    r"git\s+(?:log|status)|docker\s+logs|kubectl\s+logs|tail)\b"
 )
 _CMD_FILE_RE = re.compile(
     r"(?i)(?:^|[;&|]\s*)(?:cat|type|head|gc|get-content|bat|nl|sed\s+-n)\b"
@@ -211,10 +212,11 @@ def _clamp_rendered(lines: list[str], budget_chars: int, max_lines: int | None) 
     for ln in lines:
         add = len((ln + "\n").encode("utf-8"))
         if used + add > budget_chars or len("\n".join(kept + [ln])) > budget_chars:
-            rem = max(32, budget_chars - used - 4)
-            clipped = ln.encode("utf-8")[:rem].decode("utf-8", errors="ignore").rstrip()
-            if clipped:
-                kept.append(clipped + "…")
+            rem = budget_chars - used - 4
+            if rem >= 16:
+                clipped = ln.encode("utf-8")[:rem].decode("utf-8", errors="ignore").rstrip()
+                if clipped:
+                    kept.append(clipped + "…")
             extra_omitted += max(0, len(lines) - len(kept))
             break
         kept.append(ln)
@@ -575,7 +577,39 @@ def filter_diff_output(
     if len(body) <= budget_chars and len(body.encode("utf-8")) <= budget_chars and not over_lines:
         return body, omitted
 
-    # Fallback: per-file diff summary with headers + hunk headers + added/deleted counts
+    # Step 2: drop ±1 unchanged context lines while keeping headers, hunks, and +/- changes
+    no_ctx_indices = [idx for idx, ln in enumerate(lines) if _is_diff_signal(ln)]
+    no_ctx_rendered: list[str] = []
+    no_ctx_omitted = max(0, n - len(no_ctx_indices))
+    prev = -1
+    for idx in no_ctx_indices:
+        if idx > prev + 1:
+            no_ctx_rendered.append(f"… {idx - prev - 1} context lines omitted …")
+        no_ctx_rendered.append(lines[idx])
+        prev = idx
+    if prev < n - 1:
+        no_ctx_rendered.append(f"… {n - 1 - prev} context lines omitted …")
+
+    no_ctx_body = "\n".join(no_ctx_rendered)
+    no_ctx_over_lines = max_lines is not None and max_lines > 0 and len(no_ctx_rendered) > max_lines
+    if (
+        no_ctx_rendered
+        and len(no_ctx_body) <= budget_chars
+        and len(no_ctx_body.encode("utf-8")) <= budget_chars
+        and not no_ctx_over_lines
+    ):
+        return no_ctx_body, no_ctx_omitted
+
+    file_count = sum(
+        1
+        for ln in lines
+        if ln.startswith("diff --git ") or ln.startswith("*** Update File:") or ln.startswith("*** Add File:")
+    )
+    if no_ctx_rendered and file_count <= 4:
+        final_text, extra = _clamp_rendered(no_ctx_rendered, budget_chars, max_lines)
+        return final_text, no_ctx_omitted + extra
+
+    # Fallback for huge multi-file diffs: per-file summary with headers, hunks, and +/- counts
     summary_lines: list[str] = []
     cur_file = ""
     adds = dels = 0

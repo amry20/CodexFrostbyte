@@ -249,50 +249,79 @@ def _try_summarize_json_or_jsonl(text: str) -> tuple[list[str], str] | None:
         except json.JSONDecodeError:
             pass
 
-    # 2. JSONL stream
+    # 2. JSONL / NDJSON stream (tolerates interleaved or trailing plain-text log/warn lines)
     raw_lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
-    if len(raw_lines) >= 6 and all(ln.startswith("{") and ln.endswith("}") for ln in raw_lines[:6]):
+    if len(raw_lines) >= 4:
         parsed_rows: list[dict[str, Any]] = []
+        non_json_lines: list[str] = []
         all_keys: list[str] = []
         seen_keys: set[str] = set()
         for ln in raw_lines:
-            try:
-                obj = json.loads(ln)
-            except json.JSONDecodeError:
-                return None
-            if not isinstance(obj, dict):
-                return None
-            parsed_rows.append(obj)
-            for k in obj.keys():
-                ks = str(k)
-                if ks not in seen_keys:
-                    seen_keys.add(ks)
-                    all_keys.append(ks)
+            if ln.startswith("{") and ln.endswith("}"):
+                try:
+                    obj = json.loads(ln)
+                    if isinstance(obj, dict):
+                        parsed_rows.append(obj)
+                        for k in obj.keys():
+                            ks = str(k)
+                            if ks not in seen_keys:
+                                seen_keys.add(ks)
+                                all_keys.append(ks)
+                        continue
+                except json.JSONDecodeError:
+                    pass
+            non_json_lines.append(ln)
 
-        out: list[str] = [
-            f"JSONL stream ({len(parsed_rows)} records); keys: {', '.join(all_keys[:20])}"
-        ]
-        if len(all_keys) > 20:
-            out.append(f"  … +{len(all_keys) - 20} more keys")
-        err_rows = [row for row in parsed_rows if _contains_error_signal(row)]
-        if err_rows:
-            out.append(f"Preserved error/warning records ({len(err_rows)} total, showing {min(len(err_rows), 10)}):")
-            for row in err_rows[:10]:
-                out.append(f"  - {_truncate_str(json.dumps(row, ensure_ascii=False), 240)}")
-        else:
-            out.append(f"First record: {_truncate_str(json.dumps(parsed_rows[0], ensure_ascii=False), 200)}")
-            out.append(f"Last record: {_truncate_str(json.dumps(parsed_rows[-1], ensure_ascii=False), 200)}")
-        return out, "jsonl"
+        if len(parsed_rows) >= 4 and len(parsed_rows) >= len(raw_lines) * 0.5:
+            out: list[str] = [
+                f"JSONL stream ({len(parsed_rows)} records); keys: {', '.join(all_keys[:20])}"
+            ]
+            if len(all_keys) > 20:
+                out.append(f"  … +{len(all_keys) - 20} more keys")
+            err_rows = [row for row in parsed_rows if _contains_error_signal(row)]
+            if err_rows:
+                shown_errs = err_rows[-6:] if len(err_rows) > 6 else err_rows
+                out.append(
+                    f"Preserved error/warning records ({len(err_rows)} total, showing {len(shown_errs)}):"
+                )
+                for row in shown_errs:
+                    out.append(f"  - {_truncate_str(json.dumps(row, ensure_ascii=False), 240)}")
+            key_tail_rows = [
+                row
+                for row in parsed_rows
+                if row.get("type") in {"turn.completed", "result", "error"}
+                or (
+                    isinstance(row.get("item"), dict)
+                    and row["item"].get("type") in {"agent_message", "error"}
+                )
+            ]
+            if key_tail_rows:
+                out.append("Key completion/message events:")
+                for row in key_tail_rows[-4:]:
+                    out.append(f"  - {_truncate_str(json.dumps(row, ensure_ascii=False), 240)}")
+            else:
+                out.append(f"First record: {_truncate_str(json.dumps(parsed_rows[0], ensure_ascii=False), 200)}")
+                if len(parsed_rows) > 1:
+                    out.append(f"Last record: {_truncate_str(json.dumps(parsed_rows[-1], ensure_ascii=False), 200)}")
+            if non_json_lines:
+                sig_plain = [ln for ln in non_json_lines if _SIGNAL_RE.search(ln)]
+                if sig_plain:
+                    out.append(f"Plain-text signals ({len(sig_plain)}):")
+                    for ln in sig_plain[:4]:
+                        out.append(f"  - {_truncate_str(ln, 200)}")
+            return out, "jsonl"
 
     return None
 
 
+_DIFF_CMD_RE = re.compile(r"(?i)(?:^|[;&|]\s*)(?:git\s+(?:diff|show)|apply_patch)\b")
 _SEARCH_CMD_RE = re.compile(
     r"(?i)(?:^|[;&|]\s*)(?:rg|grep|ag|ack|fd|find|tree|ls|dir|gci|get-childitem|select-string)\b"
 )
 _LOG_CMD_RE = re.compile(
-    r"(?i)(?:^|[;&|]\s*)(?:pytest|python\s+-m\s+pytest|unittest|npm\s+test|pnpm\s+test|yarn\s+test|"
-    r"cargo\s+test|go\s+test|jest|vitest|git\s+(?:log|diff|show|status)|docker\s+logs|kubectl\s+logs|tail)\b"
+    r"(?i)(?:^|[;&|]\s*)(?:pytest|(?:python(?:\d+(?:\.\d+)*)?|py(?:\s+-\d+(?:\.\d+)*)?)\s+-m\s+(?:pytest|unittest)|"
+    r"unittest|npm\s+test|pnpm\s+test|yarn\s+test|cargo\s+test|go\s+test|jest|vitest|"
+    r"git\s+(?:log|status)|docker\s+logs|kubectl\s+logs|tail)\b"
 )
 _FILE_CMD_RE = re.compile(
     r"(?i)(?:^|[;&|]\s*)(?:cat|type|head|gc|get-content|bat|nl|sed\s+-n)\b"
@@ -312,6 +341,8 @@ def resolve_command_caps(
     cmd = (command or "").strip()
     if not cmd:
         return max_bytes, max_lines, "default"
+    if _DIFF_CMD_RE.search(cmd):
+        return max_bytes, max(max_lines, 120), "diff"
     if _SEARCH_CMD_RE.search(cmd):
         return min(max_bytes, search_max_bytes), min(max_lines, 45), "search"
     if _LOG_CMD_RE.search(cmd):

@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -326,6 +326,46 @@ class TestInstallerCliDashboard(unittest.TestCase):
                 out_clr = io.StringIO()
                 with redirect_stdout(out_clr):
                     self.assertEqual(cli_main(["ab", "clear"]), 0)
+                self.assertEqual(summarize_experiments(ledger)["total_runs"], 0)
+
+    def test_handoff_dedups_compaction_pairs_and_normalizes_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sess = Path(tmp) / "rollout.jsonl"
+            records = [
+                {"type": "session_meta", "payload": {"id": "cmp-1", "cwd": r"D:\Repo"}},
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "custom_tool_call",
+                        "name": "exec_command",
+                        "input": '{"cmd": "Get-Content C:\\\\Users\\\\User\\\\AGENTS.md"}',
+                    },
+                },
+                {"type": "compacted", "payload": {"replacement_history": []}},
+                {"type": "event_msg", "payload": {"type": "context_compacted"}},
+                {"type": "compacted", "payload": {"replacement_history": []}},
+                {"type": "event_msg", "payload": {"type": "context_compacted"}},
+            ]
+            sess.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+            tel = read_session_telemetry(sess)
+            self.assertEqual(tel["compactions"], 2)
+            self.assertIn(r"C:\Users\User\AGENTS.md", tel["files"])
+            self.assertNotIn(r"C:\\Users\\User\\AGENTS.md", tel["files"])
+
+    def test_ab_record_rejects_missing_session_without_polluting_store(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            ledger = home / "frostbyte" / "ledger.jsonl"
+            env = {
+                "CODEX_HOME": str(home),
+                "FROSTBYTE_LEDGER": str(ledger),
+            }
+            with patch.dict(os.environ, env, clear=False):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    rc = cli_main(["ab", "record", "--label", "baseline", "--task", "t1", "--session-id", "does-not-exist"])
+                self.assertEqual(rc, 1)
+                self.assertIn("not found", err.getvalue().lower())
                 self.assertEqual(summarize_experiments(ledger)["total_runs"], 0)
 
 

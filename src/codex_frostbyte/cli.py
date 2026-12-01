@@ -330,14 +330,18 @@ def _cmd_ab(args: argparse.Namespace) -> int:
     cfg = Config.from_env()
     action = args.ab_action
     if action == "record":
-        entry = record_experiment(
-            cfg.ledger_path,
-            label=args.label,
-            task_id=args.task or "",
-            session_id=args.session_id or "",
-            quota_delta_percent=args.quota_delta,
-            notes=args.notes or "",
-        )
+        try:
+            entry = record_experiment(
+                cfg.ledger_path,
+                label=args.label,
+                task_id=args.task or "",
+                session_id=args.session_id or "",
+                quota_delta_percent=args.quota_delta,
+                notes=args.notes or "",
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 1
         print(
             f"Recorded {entry['label']} run {entry['run_id']} "
             f"(session={entry['session_id'] or 'none'}, in={entry['input_tokens']:,}, "

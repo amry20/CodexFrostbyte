@@ -11,23 +11,12 @@ from pathlib import Path
 
 _IDEMPOTENT_RE = re.compile(
     r"^\s*(?:"
-    r"git\s+(?:status|diff|log|branch|show|rev-parse|remote\s+-v|tag)"
-    r"|ls(?:\s|$)"
-    r"|dir(?:\s|$)"
+    r"git\s+(?:rev-parse\s+--show-toplevel|remote\s+-v)"
     r"|pwd(?:\s|$)"
     r"|which\s+"
     r"|where(?:\.exe)?\s+"
-    r"|rg(?:\s|$)"
-    r"|grep(?:\s|$)"
-    r"|findstr(?:\s|$)"
-    r"|Select-String(?:\s|$)"
-    r"|cat(?:\s|$)"
-    r"|head(?:\s|$)"
-    r"|tail(?:\s|$)"
-    r"|Get-ChildItem(?:\s|$)"
     r"|Get-Location(?:\s|$)"
-    r"|Get-Content(?:\s|$)"
-    r"|(?:python|python3|node|uv|rtk|frostbyte|git|rustc|cargo|go)\s+--version"
+    r"|(?:python|python3|node|uv|rtk|frostbyte|codex-frostbyte|git|rustc|cargo|go)\s+--version"
     r")",
     re.IGNORECASE,
 )

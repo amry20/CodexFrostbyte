@@ -98,16 +98,23 @@ def record_experiment(
     """Snapshot a Codex session + FrostByte ledger metrics as an A/B experiment run."""
     normalized_label = label.strip().lower() or "treatment"
     target_path = exp_path or experiments_path(ledger_path)
-    target_session = session_path or find_latest_session(
-        sessions_root=sessions_root,
-        session_id=session_id or None,
-    )
+    requested_sid = session_id.strip()
+    if session_path is not None:
+        if not session_path.is_file():
+            raise FileNotFoundError(f"Codex session file not found: {session_path}")
+        target_session = session_path
+    else:
+        target_session = find_latest_session(
+            sessions_root=sessions_root,
+            session_id=requested_sid or None,
+        )
+        if target_session is None or not target_session.is_file():
+            if requested_sid:
+                raise FileNotFoundError(f"Codex session not found: {requested_sid}")
+            raise FileNotFoundError("No Codex session rollout JSONL found.")
 
-    telemetry: dict[str, Any] = {}
-    resolved_session_id = session_id.strip()
-    if target_session is not None and target_session.is_file():
-        telemetry = read_session_telemetry(target_session)
-        resolved_session_id = resolved_session_id or str(telemetry.get("session_id") or "")
+    telemetry = read_session_telemetry(target_session)
+    resolved_session_id = requested_sid or str(telemetry.get("session_id") or "")
 
     usage = telemetry.get("total_token_usage") or {}
     in_tok = int(usage.get("input_tokens") or 0)

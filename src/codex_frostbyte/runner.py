@@ -104,11 +104,14 @@ def exec_condensed(
 
     if res.condensed and orig_bytes > res.out_bytes and orig_bytes > 0:
         final_out = res.text
+        cond_bytes = len(final_out.encode("utf-8"))
+        if final_out and not final_out.endswith("\n"):
+            final_out += "\n"
     else:
         final_out = combined
-    if final_out and not final_out.endswith("\n"):
-        final_out += "\n"
-    cond_bytes = len(final_out.encode("utf-8"))
+        cond_bytes = orig_bytes
+        if final_out and not final_out.endswith("\n"):
+            final_out += "\n"
 
     if cfg.cache_enabled and rc == 0 and is_idempotent_command(command):
         cmd_cache.put(
