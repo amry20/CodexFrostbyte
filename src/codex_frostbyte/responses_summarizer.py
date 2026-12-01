@@ -357,6 +357,39 @@ class FrozenPrefixStore:
                     pass
 
 
+_SCAFFOLDING_PREFIXES = (
+    "# agents.md instructions",
+    "<instructions>",
+    "<environment_context>",
+    "<permissions instructions>",
+    "<tools>",
+)
+_KNOWN_CONVERSATION_TYPES = {
+    "message",
+    "function_call",
+    "custom_tool_call",
+    "function_call_output",
+    "custom_tool_call_output",
+    "reasoning",
+}
+
+
+def _is_protected_protocol_item(item: Any) -> bool:
+    """Return True for tool schemas, developer/system instructions, compaction tokens, and runtime scaffolding."""
+    if not isinstance(item, dict):
+        return False
+    itype = item.get("type")
+    if itype not in _KNOWN_CONVERSATION_TYPES:
+        return True
+    if item.get("role") in {"system", "developer"}:
+        return True
+    if itype == "message" and item.get("role") == "user":
+        txt = _extract_item_plain_text(item).lstrip().lower()
+        if txt.startswith(_SCAFFOLDING_PREFIXES):
+            return True
+    return False
+
+
 def _condense_item(
     item: Any,
     *,
@@ -366,7 +399,7 @@ def _condense_item(
     tool_name: str = "",
     command: str = "",
 ) -> Any:
-    if not isinstance(item, dict):
+    if not isinstance(item, dict) or _is_protected_protocol_item(item):
         return item
     itype = item.get("type")
     if itype in {"reasoning", "function_call", "custom_tool_call"}:
@@ -735,7 +768,7 @@ def compact_full_history_payload(
     best_k = 0
     best_prefix: list[Any] | None = None
     for k in range(len(items), 0, -1):
-        hit = active_store.get(hashes[k - 1] + ":epoch")
+        hit = active_store.get(hashes[k - 1] + ":epoch2")
         if hit is not None:
             best_k = k
             best_prefix = hit
@@ -785,18 +818,13 @@ def compact_full_history_payload(
         }
 
     # At/above threshold: intentionally break cache 1x and freeze compact epoch prefix
-    sys_end = 0
-    while sys_end < len(items):
-        it = items[sys_end]
-        if isinstance(it, dict) and it.get("type") == "message" and it.get("role") in {"system", "developer"}:
-            sys_end += 1
-        else:
-            break
+    raw_split = max(0, len(items) - tail_keep)
+    split_k = _safe_split_index(items, 0, raw_split)
 
-    raw_split = max(sys_end, len(items) - tail_keep)
-    split_k = _safe_split_index(items, sys_end, raw_split)
+    protected_items = [it for it in items[:split_k] if _is_protected_protocol_item(it)]
+    foldable_items = [it for it in items[:split_k] if not _is_protected_protocol_item(it)]
 
-    if split_k <= sys_end or split_k <= best_k:
+    if split_k <= best_k or len(foldable_items) < 4:
         final_items = (best_prefix or []) + condensed_suffix
         new_chars = sum(_item_chars(it) for it in final_items)
         saved_chars = max(0, total_chars - new_chars)
@@ -813,10 +841,20 @@ def compact_full_history_payload(
             "frozen_k": best_k,
         }
 
-    if best_prefix is not None and best_k > sys_end:
-        epoch_source = best_prefix[sys_end:] + items[best_k:split_k]
+    if best_prefix is not None:
+        prior_digests = [
+            it
+            for it in best_prefix
+            if isinstance(it, dict)
+            and it.get("type") == "message"
+            and it.get("role") == "user"
+            and _extract_item_plain_text(it).startswith("[FROSTBYTE_AUTO_COMPACT")
+        ]
+        epoch_source = prior_digests + [
+            it for it in items[best_k:split_k] if not _is_protected_protocol_item(it)
+        ]
     else:
-        epoch_source = items[sys_end:split_k]
+        epoch_source = foldable_items
     epoch_raw_chars = sum(_item_chars(it) for it in epoch_source)
     digest_text = _build_epoch_digest(epoch_source, epoch_raw_chars)
     digest_msg = {
@@ -824,15 +862,15 @@ def compact_full_history_payload(
         "role": "user",
         "content": [{"type": "input_text", "text": digest_text}],
     }
-    new_prefix = list(items[:sys_end]) + [digest_msg]
-    active_store.put(hashes[split_k - 1] + ":epoch", new_prefix)
-
+    new_prefix = protected_items + [digest_msg]
     tail_items = [_condense_suffix_item(it) for it in items[split_k:]]
     final_items = new_prefix + tail_items
     new_chars = sum(_item_chars(it) for it in final_items)
     saved_chars = max(0, total_chars - new_chars)
     if saved_chars == 0:
         return payload, {"rewritten": False, "saved_chars": 0, "auto_compacted": False}
+
+    active_store.put(hashes[split_k - 1] + ":epoch2", new_prefix)
 
     out_payload = dict(payload)
     out_payload["input"] = final_items

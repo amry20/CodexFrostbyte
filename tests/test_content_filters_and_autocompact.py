@@ -23,6 +23,7 @@ from codex_frostbyte.mitm_addon import _handle_responses_request_payload
 from codex_frostbyte.responses_summarizer import (
     FrozenPrefixStore,
     ToolCallTracker,
+    _condense_item,
     compact_full_history_payload,
     summarize_delta_payload,
 )
@@ -238,6 +239,97 @@ class TestTrackerDeltaAndAutoCompact(unittest.TestCase):
             )
             self.assertTrue(stats_2["auto_compacted"])
             self.assertLess(len(out_2["input"]), 12)
+
+    def test_auto_compact_preserves_additional_tools_developer_and_compaction_items(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "prefixes.json"
+            store = FrozenPrefixStore(path=cache_path)
+            add_tools = {
+                "type": "additional_tools",
+                "id": "at_1",
+                "role": "developer",
+                "tools": [{"type": "namespace", "name": "functions", "tools": [{"type": "custom", "name": "exec"}]}],
+            }
+            dev_sys = {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "You are Codex. " + ("instruction " * 300)}],
+            }
+            agents_msg = {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "# AGENTS.md instructions\n\n<INSTRUCTIONS>rules</INSTRUCTIONS>"}],
+            }
+            comp_item = {"type": "compaction", "id": "cmp_1", "encrypted_content": "ENC_COMPACT"}
+            config_item = {"type": "configuration_update", "id": "cfg_1", "settings": {"mode": "auto"}}
+            mid_tools_dev = {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "<tools>\nAdded deferred tool namespaces: sqz_read_file\n</tools>"}],
+            }
+
+            self.assertIs(_condense_item(add_tools), add_tools)
+            self.assertIs(_condense_item(dev_sys), dev_sys)
+            self.assertIs(_condense_item(comp_item), comp_item)
+            self.assertIs(_condense_item(config_item), config_item)
+
+            items: list[dict[str, object]] = [add_tools, dev_sys, agents_msg]
+            for i in range(10):
+                items.append({"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"Turn {i} ask"}]})
+                items.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": f"Turn {i} answer"}]})
+            items.extend([comp_item, config_item, mid_tools_dev])
+            for i in range(10, 22):
+                items.append({"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"Turn {i} ask"}]})
+                items.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": f"Turn {i} answer"}]})
+
+            out, stats = compact_full_history_payload(
+                {"input": items},
+                store=store,
+                min_items=40,
+                min_chars=140_000,
+                tail_keep=6,
+            )
+            self.assertTrue(stats["rewritten"])
+            self.assertTrue(stats["auto_compacted"])
+            result_items = out["input"]
+            self.assertIn(add_tools, result_items)
+            self.assertIn(dev_sys, result_items)
+            self.assertIn(agents_msg, result_items)
+            self.assertIn(comp_item, result_items)
+            self.assertIn(config_item, result_items)
+            self.assertIn(mid_tools_dev, result_items)
+            self.assertTrue(
+                any(
+                    isinstance(it, dict)
+                    and it.get("type") == "message"
+                    and it.get("role") == "user"
+                    and "[FROSTBYTE_AUTO_COMPACT" in str(it.get("content"))
+                    for it in result_items
+                )
+            )
+            self.assertLess(len(result_items), len(items) // 2)
+            self.assertTrue(any(key.endswith(":epoch2") for key, _ in json.loads(cache_path.read_text())["entries"]))
+
+            store = FrozenPrefixStore(path=cache_path)
+
+            continued_items = items + [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Continue with tools"}]},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Tools available"}]},
+            ]
+            continued_out, continued_stats = compact_full_history_payload(
+                {"input": continued_items, "previous_response_id": "resp_prior"},
+                store=store,
+                min_items=40,
+                min_chars=140_000,
+                tail_keep=6,
+            )
+            self.assertTrue(continued_stats["rewritten"])
+            self.assertEqual(continued_out["previous_response_id"], "resp_prior")
+            protected = [add_tools, dev_sys, agents_msg, comp_item, config_item, mid_tools_dev]
+            self.assertEqual(
+                [item for item in continued_out["input"] if item in protected],
+                protected,
+            )
 
 
 class TestRereadTelemetry(unittest.TestCase):
