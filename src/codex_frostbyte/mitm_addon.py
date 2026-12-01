@@ -92,14 +92,18 @@ def _handle_responses_request_payload(
         return None, {"rewritten": False}
 
     if payload.get("previous_response_id"):
-        new_payload, delta_stats = summarize_responses_payload(
-            payload, store=active_store, tool_outputs_only=True
-        )
-        status = "delta-batch-condensed"
-        if not delta_stats.get("rewritten"):
-            new_payload, delta_stats = summarize_delta_payload(payload)
-            status = "delta-condensed"
-        if delta_stats.get("rewritten"):
+        batch_payload, batch_stats = (payload, {"rewritten": False})
+        if active_cfg.rewrite_cached_history:
+            batch_payload, batch_stats = summarize_responses_payload(
+                payload, store=active_store, tool_outputs_only=True
+            )
+        # A multi-item delta may include cached history. Only a single item is
+        # known to be newly supplied without tracking the server-side timeline.
+        if len(items) == 1 or active_cfg.rewrite_cached_history:
+            new_payload, delta_stats = summarize_delta_payload(batch_payload)
+        else:
+            new_payload, delta_stats = batch_payload, {"rewritten": False}
+        if batch_stats.get("rewritten") or delta_stats.get("rewritten"):
             serialized = json.dumps(new_payload, ensure_ascii=False)
             new_bytes = len(serialized.encode("utf-8"))
             record_saving(
@@ -110,9 +114,12 @@ def _handle_responses_request_payload(
                 condensed_bytes=new_bytes,
                 rewritten=True,
                 input_items=len(items),
-                status=status,
+                status="delta-batch-condensed" if batch_stats.get("rewritten") else "delta-condensed",
             )
-            return new_payload, delta_stats
+            return new_payload, {
+                "rewritten": True,
+                "saved_chars": max(0, len(json.dumps(payload, ensure_ascii=False)) - len(serialized)),
+            }
         record_saving(
             active_cfg.ledger_path,
             source=source,
@@ -125,7 +132,10 @@ def _handle_responses_request_payload(
         )
         return None, {"rewritten": False}
 
-    new_payload, stats = summarize_responses_payload(payload, store=active_store)
+    if not active_cfg.rewrite_cached_history:
+        new_payload, stats = payload, {"rewritten": False, "saved_chars": 0}
+    else:
+        new_payload, stats = summarize_responses_payload(payload, store=active_store)
     if stats.get("rewritten"):
         serialized = json.dumps(new_payload, ensure_ascii=False)
         new_bytes = len(serialized.encode("utf-8"))
