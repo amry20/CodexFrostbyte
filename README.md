@@ -10,8 +10,8 @@ Zero-dependency token-saving suite for **OpenAI Codex** (Codex CLI, Codex VS Cod
    - Includes a 300s TTL cache for safe read-only commands.
 2. **Layer 2 — MITM Responses API Prefix Summarizer**
    - Intercepts HTTP and WebSocket `/responses` traffic (`chatgpt.com/backend-api/codex/responses` and `api.openai.com/v1/responses`).
-   - By default, preserves multi-item history to avoid invalidating provider prompt caching. Optional history rewriting condenses old `function_call_output` and large `message` items while preserving `reasoning` and `function_call` items verbatim.
-   - Condenses oversized single-item tool outputs in `previous_response_id` continuations. Optional history rewriting also condenses old tool outputs in large batches.
+   - Condenses old `function_call_output` and large `message` items in multi-item history while preserving `reasoning` and `function_call` items verbatim.
+   - Condenses oversized tool outputs in `previous_response_id` continuations, including large batches.
    - Optional server-side compaction adds `context_management` only to public `api.openai.com/v1/responses` create requests. ChatGPT Codex Responses Lite rejects it (`X-OpenAI-Internal-Codex-Responses-Lite does not support server-side compaction`), so this proxy never injects the field there.
    - Optional history rewriting freezes condensed prefixes via `FrozenPrefixStore`. The cache survives proxy restarts at `~/.codex/frostbyte/cache/frozen-prefixes.json` when `FROSTBYTE_CACHE=1`; it contains request content in plaintext. Set `FROSTBYTE_CACHE=0` to keep prefixes in memory only.
    - Live Web Monitor Dashboard (`http://127.0.0.1:8788/`) uses the AntigravityFrostByte layout with Codex-specific metrics. Windows Job Object supervises `mitmdump` on `:8083`.
@@ -53,7 +53,7 @@ codex-frostbyte bypass -- <cmd>  # Run a command without condensing
 
 Persistent alternative: set `[compaction] server_compact_threshold = 80000` in `~/.codex/frostbyte/config.toml`, then restart the proxy. `FROSTBYTE_SERVER_COMPACT_THRESHOLD` overrides this file; set the value to `0` to disable it. This setting has no effect on ChatGPT Codex Responses Lite; use Codex's own compaction there.
 
-History rewriting is off by default because local usage telemetry showed much lower cached-input ratios after old turns were rewritten. To opt in, set `[compaction] rewrite_cached_history = true` in the same config file, or set `FROSTBYTE_REWRITE_CACHED_HISTORY=1`, then restart the proxy. This can lower raw prompt size while increasing uncached input; compare provider `prompt_tokens` and `cached_tokens`, not the estimated ledger savings alone.
+History rewriting is on by default to reduce total input. To preserve provider prompt caching instead, set `[compaction] rewrite_cached_history = false` in the same config file, or set `FROSTBYTE_REWRITE_CACHED_HISTORY=0`, then restart the proxy. Rewriting can lower total `prompt_tokens` while increasing uncached input. Compare actual provider `prompt_tokens`, `cached_tokens`, and account usage; ledger byte-based token savings are only estimates.
 
 Optional cache-routing experiment: set `[cache] stable_prompt_cache_key = true` in the same config file and restart the proxy. This replaces an existing `prompt_cache_key` with a stable, model-scoped value across sessions; it never adds the field when absent and never changes prompt content. Exact prefix matching still controls cache hits. Disable with `false` or `FROSTBYTE_STABLE_PROMPT_CACHE_KEY=0` if cached-token usage does not improve or the endpoint rejects it.
 

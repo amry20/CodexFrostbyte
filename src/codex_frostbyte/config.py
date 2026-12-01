@@ -69,16 +69,16 @@ def _stable_prompt_cache_key(base: Path) -> bool:
 
 
 def _rewrite_cached_history(base: Path) -> bool:
-    """Opt in to rewriting old turns, which can invalidate provider prompt caching."""
+    """Rewrite old turns by default to reduce total input tokens."""
     config_path = base / "config.toml"
-    enabled = False
+    enabled = True
     if config_path.is_file():
         with config_path.open("rb") as config_file:
             data = tomllib.load(config_file)
         compaction = data.get("compaction", {})
         if not isinstance(compaction, dict):
             raise ValueError(f"[compaction] must be a TOML table in {config_path}")
-        enabled = compaction.get("rewrite_cached_history", False)
+        enabled = compaction.get("rewrite_cached_history", True)
         if not isinstance(enabled, bool):
             raise ValueError(f"rewrite_cached_history must be a boolean in {config_path}")
     return _env_bool("FROSTBYTE_REWRITE_CACHED_HISTORY", enabled)
@@ -99,7 +99,7 @@ class Config:
     dashboard_port: int = 8788
     server_compact_threshold: int = 0
     stable_prompt_cache_key: bool = False
-    rewrite_cached_history: bool = False
+    rewrite_cached_history: bool = True
 
     @classmethod
     def from_env(cls) -> Config:

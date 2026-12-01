@@ -176,14 +176,14 @@ class TestResponsesSummarizer(unittest.TestCase):
             self.assertLess(len(rewritten["input"][-1]["output"]), len(output))
             self.assertIn('"status": "delta-batch-condensed"', ledger.read_text(encoding="utf-8"))
 
-    def test_default_keeps_multi_item_history_and_full_history_unchanged(self) -> None:
+    def test_opt_out_keeps_multi_item_history_and_full_history_unchanged(self) -> None:
         output = "\n".join(f"log row {i}: ok" for i in range(200))
         items = [
             {"type": "function_call_output", "call_id": f"call_{i}", "output": output}
             for i in range(22)
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = Config(ledger_path=Path(tmp) / "ledger.jsonl")
+            cfg = Config(ledger_path=Path(tmp) / "ledger.jsonl", rewrite_cached_history=False)
             for previous_id in ("resp_123", None):
                 payload = {"previous_response_id": previous_id, "input": items}
                 rewritten, stats = mitm_addon._handle_responses_request_payload(
@@ -197,19 +197,22 @@ class TestResponsesSummarizer(unittest.TestCase):
                 self.assertIsNone(rewritten)
                 self.assertFalse(stats["rewritten"])
 
-    def test_rewrite_cached_history_config_is_opt_in(self) -> None:
+    def test_rewrite_cached_history_config_is_opt_out(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / "frostbyte"
             base.mkdir()
             (base / "config.toml").write_text(
-                "[compaction]\nrewrite_cached_history = true\n", encoding="utf-8"
+                "[compaction]\nrewrite_cached_history = false\n", encoding="utf-8"
             )
             with patch.dict("os.environ", {"CODEX_HOME": tmp}, clear=True):
-                self.assertTrue(Config.from_env().rewrite_cached_history)
-            with patch.dict(
-                "os.environ", {"CODEX_HOME": tmp, "FROSTBYTE_REWRITE_CACHED_HISTORY": "0"}, clear=True
-            ):
                 self.assertFalse(Config.from_env().rewrite_cached_history)
+            with patch.dict(
+                "os.environ", {"CODEX_HOME": tmp, "FROSTBYTE_REWRITE_CACHED_HISTORY": "1"}, clear=True
+            ):
+                self.assertTrue(Config.from_env().rewrite_cached_history)
+            (base / "config.toml").unlink()
+            with patch.dict("os.environ", {"CODEX_HOME": tmp}, clear=True):
+                self.assertTrue(Config.from_env().rewrite_cached_history)
 
     def test_frozen_prefix_persists_and_separates_rewrite_modes(self) -> None:
         output = "\n".join(f"INFO item={i}: ok" for i in range(200))
