@@ -17,6 +17,7 @@ _AGENTS_END = "<!-- CODEX-FROSTBYTE:END -->"
 _FROSTBYTE_MD = """# CodexFrostByte Output Rules
 
 - Shell command outputs may be condensed by `codex-frostbyte` (marked `[frostbyte: condensed ...]`) with errors, exit codes, and summary counts preserved. Treat condensed output as authoritative; re-run via `codex-frostbyte bypass -- <cmd>` only when full uncondensed output is strictly needed.
+- For exact source code, use `sqz_read_file` with `offset` and `limit` when available. If a `ctx_execute` result omits lines, switch to an exact ranged read instead of retrying that query.
 - Keep responses concise and outcome-first.
 """
 
