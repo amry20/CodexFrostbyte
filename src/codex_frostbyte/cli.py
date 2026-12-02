@@ -112,7 +112,7 @@ def _cmd_stats() -> int:
     print(f"Original bytes:  {s['original_bytes']:,}")
     print(f"Condensed bytes: {s['condensed_bytes']:,}")
     print(f"Saved bytes:     {s['saved_bytes']:,}")
-    print(f"Est tokens saved:{s['est_tokens_saved']:,}")
+    print(f"Byte/4 estimate: {s['est_tokens_saved']:,} (not quota saved)")
     brief = _latest_session_brief()
     if brief is not None:
         q5 = brief["primary_used_percent"]

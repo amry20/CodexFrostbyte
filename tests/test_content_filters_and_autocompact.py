@@ -34,6 +34,7 @@ from codex_frostbyte.responses_summarizer import (
     _condense_item,
     compact_full_history_payload,
     summarize_delta_payload,
+    summarize_responses_payload,
 )
 
 
@@ -146,6 +147,38 @@ class TestContentFilters(unittest.TestCase):
 
 
 class TestTrackerDeltaAndAutoCompact(unittest.TestCase):
+    def test_json_tool_parts_shrink_when_metadata_exceeds_part_budget(self) -> None:
+        parts = [
+            {"type": "input_text", "text": "Script completed\nOutput:\n"},
+            *[
+                {
+                    "type": "input_text",
+                    "text": json.dumps({
+                        "i": index,
+                        "result": {
+                            "chunk_id": f"chunk-{index}",
+                            "wall_time_seconds": 1.25,
+                            "exit_code": 0,
+                            "original_token_count": 600,
+                            "output": "line of source text\n" * 100,
+                        },
+                    }),
+                }
+                for index in range(3)
+            ],
+        ]
+        item = {"type": "custom_tool_call_output", "call_id": "call_1", "output": parts}
+
+        condensed = _condense_item(item, response_budget=400)
+
+        self.assertEqual(condensed["call_id"], item["call_id"])
+        self.assertLess(len(json.dumps(condensed)), len(json.dumps(item)) // 2)
+        for index, part in enumerate(condensed["output"][1:]):
+            result = json.loads(part["text"])["result"]
+            self.assertEqual(result["exit_code"], 0)
+            self.assertEqual(result["chunk_id"], f"chunk-{index}")
+            self.assertTrue(result["output"])
+
     def test_cached_full_history_waits_until_cache_is_cold(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -445,6 +478,19 @@ class TestRereadTelemetry(unittest.TestCase):
 
 
 class TestAutoSessionRollover(unittest.TestCase):
+    def test_rollover_requires_complete_observed_history(self) -> None:
+        shadow = SessionShadowStore()
+        shadow.record_request("sess", {
+            "previous_response_id": "resp_before_proxy",
+            "instructions": "Keep the task context",
+            "input": [{"type": "message", "role": "user", "content": "continue"}],
+        })
+        shadow.record_response("sess", {
+            "output": [{"type": "message", "role": "assistant", "content": "done"}],
+            "usage": {"input_tokens": 80_000},
+        })
+        self.assertFalse(shadow.should_rollover("sess", 75_000, {"previous_response_id": "resp_new"}))
+
     def test_auto_rollover_rotates_session_with_summary_and_keeps_new_sid(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -699,6 +745,79 @@ class TestAutoSessionRollover(unittest.TestCase):
             ledger_rows = [json.loads(ln) for ln in (root / "ledger.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
             self.assertEqual(ledger_rows[-1]["status"], "ws-reset-compacted")
 
+    def test_replayed_response_prefix_is_trimmed_after_shadow_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(ledger_path=root / "ledger.jsonl", cache_dir=root / "cache", auto_rollover_enabled=False)
+            prior = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Old question"}]}
+            answer = {"type": "message", "id": "msg_replay", "role": "assistant", "content": [{"type": "output_text", "text": "Old answer"}]}
+            latest = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "New question"}]}
+            shadow = SessionShadowStore(state_dir=root / "shadow")
+            shadow.record_request("sess-replay", {"input": [prior]})
+            shadow.record_response("sess-replay", {"id": "resp_replay", "output": [answer]})
+            restarted = SessionShadowStore(state_dir=root / "shadow")
+            replay_prefix = [prior] + [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"Historic {i}"}]}
+                for i in range(345)
+            ]
+            protected = {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Keep this instruction"}]}
+            replay_prefix.insert(1, protected)
+            replayed_answer = {**answer, "status": "completed"}
+            payload = {"previous_response_id": "resp_replay", "input": replay_prefix + [replayed_answer, latest]}
+            out, stats = _handle_responses_request_payload(
+                payload, len(json.dumps(payload).encode("utf-8")),
+                "https://chatgpt.com/backend-api/codex/responses", "mitm_ws",
+                cfg=cfg, store=FrozenPrefixStore(), tracker=ToolCallTracker(),
+                shadow=restarted, session_id="sess-replay",
+            )
+            self.assertTrue(stats["rewritten"])
+            self.assertEqual(out["previous_response_id"], "resp_replay")
+            self.assertEqual(out["input"], [protected, latest])
+            self.assertEqual(restarted.replay_cut("sess-replay", "other_response", payload["input"]), 0)
+            self.assertEqual(restarted.replay_cut("sess-replay", "resp_replay", [prior, latest]), 0)
+            altered = {**replayed_answer, "content": [{"type": "output_text", "text": "Changed answer"}]}
+            self.assertEqual(restarted.replay_cut("sess-replay", "resp_replay", [prior, altered, latest]), 0)
+            miss: list[str] = []
+            self.assertEqual(restarted.replay_cut("sess-replay", "other_response", payload["input"], miss), 0)
+            self.assertEqual(miss, ["response-id-missing"])
+            miss.clear()
+            self.assertEqual(restarted.replay_cut("sess-replay", "resp_replay", [prior, altered, latest], miss), 0)
+            self.assertEqual(miss, ["anchor-content-changed"])
+            ledger = json.loads((root / "ledger.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual(ledger["status"], "delta-replay-trimmed")
+            self.assertLess(ledger["condensed_bytes"], ledger["original_bytes"] // 100)
+
+    def test_replay_cut_finds_older_response_after_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            shadow = SessionShadowStore(state_dir=Path(tmp))
+            first = {"type": "message", "id": "msg_first", "role": "assistant", "content": [{"type": "output_text", "text": "First"}]}
+            second = {"type": "message", "id": "msg_second", "role": "assistant", "content": [{"type": "output_text", "text": "Second"}]}
+            latest = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Next"}]}
+            shadow.record_response("sess-older", {"id": "resp_first", "output": [first]})
+            shadow.record_response("sess-older", {"id": "resp_second", "output": [second]})
+            restarted = SessionShadowStore(state_dir=Path(tmp))
+            self.assertEqual(restarted.replay_cut("sess-older", "resp_first", [first, second, latest]), 1)
+            self.assertEqual(restarted.replay_cut("sess-older", "resp_second", [first, second, latest]), 2)
+
+    def test_replay_prunes_only_acknowledged_tool_pairs(self) -> None:
+        old_call = {"type": "function_call", "call_id": "old", "name": "read_file", "arguments": '{"path":"a.py"}'}
+        old_output = {"type": "function_call_output", "call_id": "old", "output": "old result\n" * 100}
+        pending_call = {"type": "function_call", "call_id": "pending", "name": "read_file", "arguments": "{}"}
+        pending_output = {"type": "function_call_output", "call_id": "pending", "output": "pending result\n" * 100}
+        assistant = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Read complete"}]}
+        latest = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Continue"}]}
+        items = [old_call, old_output, pending_call, pending_output, assistant, latest, latest]
+        payload = {"input": items}
+        out, stats = summarize_responses_payload(
+            payload, store=FrozenPrefixStore(), min_items=1, min_chars=1,
+            tail_keep=2, prune_completed_tools=True, tool_outputs_only=True,
+            preserve_call_ids={"pending"},
+        )
+        self.assertTrue(stats["rewritten"])
+        self.assertEqual([x.get("call_id") for x in out["input"] if "call_id" in x], ["pending", "pending"])
+        self.assertIn("[FROSTBYTE_TOOL_SUMMARY]", out["input"][0]["content"][0]["text"])
+        self.assertEqual(out["input"][-2:], items[-2:])
+
     def test_delta_only_large_output_keeps_previous_response_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -734,6 +853,415 @@ class TestAutoSessionRollover(unittest.TestCase):
             self.assertTrue(stats.get("rewritten"))
             self.assertEqual(out["previous_response_id"], "resp_old")
             self.assertEqual(out["input"][0]["call_id"], "call_old")
+
+    def test_multi_item_delta_preserves_historical_output_for_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(
+                ledger_path=root / "ledger.jsonl",
+                cache_dir=root / "cache",
+                auto_rollover_enabled=False,
+                auto_compact_enabled=False,
+            )
+            old_output = {"type": "function_call_output", "call_id": "old", "output": "x" * 20_000}
+            payload = {
+                "model": "gpt-5.4",
+                "prompt_cache_key": "sess-batch",
+                "previous_response_id": "resp_old",
+                "input": [
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Start"}]},
+                    {"type": "function_call", "call_id": "old", "name": "read_file", "arguments": "{}"},
+                    old_output,
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Continue"}]},
+                ],
+            }
+            raw_bytes = len(json.dumps(payload).encode("utf-8"))
+            out, stats = _handle_responses_request_payload(
+                payload, raw_bytes, "https://chatgpt.com/backend-api/codex/responses", "mitm_ws",
+                cfg=cfg, store=FrozenPrefixStore(), tracker=ToolCallTracker(),
+                shadow=SessionShadowStore(), session_id="sess-batch",
+            )
+            self.assertIsNone(out)
+            self.assertFalse(stats.get("rewritten"))
+            self.assertEqual(old_output["output"], "x" * 20_000)
+            rows = [json.loads(ln) for ln in (root / "ledger.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(rows[-1]["status"], "delta-passthrough")
+
+    def test_ws_reset_after_condensed_delta_still_triggers_ws_reset_compacted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(
+                ledger_path=root / "ledger.jsonl",
+                cache_dir=root / "cache",
+                auto_rollover_enabled=False,
+                auto_compact_enabled=True,
+                auto_compact_min_items=10,
+                auto_compact_min_chars=1_000,
+                auto_compact_tail_keep=2,
+            )
+            store = FrozenPrefixStore()
+            tracker = ToolCallTracker()
+            shadow = SessionShadowStore()
+
+            prime = {
+                "model": "gpt-5.4",
+                "prompt_cache_key": "sess-condensed-reset",
+                "instructions": "You are Codex.",
+                "tools": [{"type": "function", "name": "read_file"}],
+                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Start"}]}],
+            }
+            _handle_responses_request_payload(
+                prime, 200, "https://chatgpt.com/backend-api/codex/responses", "mitm_ws",
+                cfg=cfg, store=store, tracker=tracker, shadow=shadow, session_id="sess-condensed-reset",
+            )
+            # Simulate a condensed delta stored in shadow (differs from Codex's uncondensed local history)
+            shadow.record_response("sess-condensed-reset", {
+                "output": [{"type": "function_call", "call_id": "c_0", "name": "read_file", "arguments": '{"path":"a.py"}'}],
+            })
+            shadow.record_request("sess-condensed-reset", {
+                "previous_response_id": "resp_1",
+                "input": [{"type": "function_call_output", "call_id": "c_0", "output": "[condensed]"}],
+            })
+
+            items = [
+                prime["input"][0],
+                {"type": "function_call", "call_id": "c_0", "name": "read_file", "arguments": '{"path":"a.py"}'},
+                {"type": "function_call_output", "call_id": "c_0", "output": ("raw line\n" * 60)},
+            ]
+            for i in range(1, 6):
+                items.append({"type": "function_call", "call_id": f"c_{i}", "name": "read_file", "arguments": f'{{"path":"f_{i}.py"}}'})
+                items.append({"type": "function_call_output", "call_id": f"c_{i}", "output": ("line\n" * 60) + f"end_{i}"})
+
+            raw_payload = {
+                "model": "gpt-5.4",
+                "prompt_cache_key": "sess-condensed-reset",
+                "previous_response_id": "resp_old",
+                "input": items,
+            }
+            raw_bytes = len(json.dumps(raw_payload).encode("utf-8"))
+            out, stats = _handle_responses_request_payload(
+                raw_payload, raw_bytes, "https://chatgpt.com/backend-api/codex/responses", "mitm_ws",
+                cfg=cfg, store=store, tracker=tracker, shadow=shadow, session_id="sess-condensed-reset",
+            )
+            self.assertIsNotNone(out)
+            assert out is not None
+            self.assertTrue(stats.get("rewritten"))
+            self.assertNotIn("previous_response_id", out)
+            ledger_rows = [json.loads(ln) for ln in (root / "ledger.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(ledger_rows[-1]["status"], "ws-reset-compacted")
+
+    def test_healthy_cache_preserved_even_above_3x_token_limit_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(
+                ledger_path=root / "ledger.jsonl",
+                cache_dir=root / "cache",
+                auto_rollover_enabled=False,
+                auto_rollover_token_limit=75_000,
+                auto_compact_enabled=True,
+                auto_compact_min_items=10,
+                auto_compact_min_chars=140_000,
+            )
+            shadow = SessionShadowStore()
+            shadow.record_response("sess-cache", {
+                "usage": {"input_tokens": 53_000, "input_tokens_details": {"cached_tokens": 52_500}},
+            })
+            items = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Start"}]}]
+            for i in range(12):
+                items.append({"type": "function_call", "call_id": f"c_{i}", "name": "read_file", "arguments": '{"path":"a.py"}'})
+                items.append({"type": "function_call_output", "call_id": f"c_{i}", "output": "z" * 30_000})
+            payload = {"model": "gpt-5.4", "prompt_cache_key": "sess-cache", "input": items}
+            raw_bytes = len(json.dumps(payload).encode("utf-8"))
+            self.assertGreater(raw_bytes, 225_000)
+            out, stats = _handle_responses_request_payload(
+                payload, raw_bytes, "https://chatgpt.com/backend-api/codex/responses", "mitm_ws",
+                cfg=cfg, store=FrozenPrefixStore(), tracker=ToolCallTracker(),
+                shadow=shadow, session_id="sess-cache",
+            )
+            self.assertIsNone(out)
+            self.assertFalse(stats.get("rewritten"))
+            self.assertTrue(stats.get("cache_preserved"))
+
+    def test_persisted_shadow_context_survives_restart_for_ws_reset_and_rollover(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shadow_dir = root / "shadow"
+            cfg = Config(
+                ledger_path=root / "ledger.jsonl",
+                cache_dir=root / "cache",
+                auto_rollover_enabled=True,
+                auto_rollover_token_limit=75_000,
+                auto_compact_enabled=True,
+                auto_compact_min_items=10,
+                auto_compact_min_chars=1_000,
+                auto_compact_tail_keep=2,
+            )
+            store = FrozenPrefixStore()
+            tracker = ToolCallTracker()
+            shadow1 = SessionShadowStore(state_dir=shadow_dir)
+            prime = {
+                "model": "gpt-5.4",
+                "prompt_cache_key": "sess-restart",
+                "instructions": "You are Codex.",
+                "tools": [{"type": "function", "name": "read_file"}],
+                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Fix bug"}]}],
+            }
+            _handle_responses_request_payload(
+                prime, 200, "https://chatgpt.com/backend-api/codex/responses", "mitm_ws",
+                cfg=cfg, store=store, tracker=tracker, shadow=shadow1, session_id="sess-restart",
+            )
+
+            # Simulate mitmdump restart with a fresh SessionShadowStore pointing at the same state_dir
+            shadow2 = SessionShadowStore(state_dir=shadow_dir)
+            items = [prime["input"][0]]
+            for i in range(6):
+                items.append({"type": "function_call", "call_id": f"c_{i}", "name": "read_file", "arguments": f'{{"path":"f_{i}.py"}}'})
+                items.append({"type": "function_call_output", "call_id": f"c_{i}", "output": ("line\n" * 60) + f"end_{i}"})
+            resumed_payload = {
+                "model": "gpt-5.4",
+                "prompt_cache_key": "sess-restart",
+                "previous_response_id": "resp_before_restart",
+                "input": items,
+            }
+            raw_bytes = len(json.dumps(resumed_payload).encode("utf-8"))
+            out, stats = _handle_responses_request_payload(
+                resumed_payload, raw_bytes, "https://chatgpt.com/backend-api/codex/responses", "mitm_ws",
+                cfg=cfg, store=store, tracker=tracker, shadow=shadow2, session_id="sess-restart",
+            )
+            self.assertIsNotNone(out)
+            assert out is not None
+            self.assertTrue(stats.get("rewritten"))
+            self.assertNotIn("previous_response_id", out)
+            self.assertEqual(out.get("instructions"), "You are Codex.")
+            self.assertEqual(out.get("tools"), [{"type": "function", "name": "read_file"}])
+            ledger_rows = [json.loads(ln) for ln in (root / "ledger.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(ledger_rows[-1]["status"], "ws-reset-compacted")
+
+    def test_full_history_prefix_without_instructions_cannot_reset(self) -> None:
+        shadow = SessionShadowStore()
+        first = {"type": "message", "role": "user", "content": "Fix bug"}
+        reply = {"type": "message", "role": "assistant", "content": "Working"}
+        shadow.record_request("sess-cold", {"input": [first]})
+        shadow.record_response("sess-cold", {"output": [reply]})
+        items = [first, reply, {"type": "message", "role": "user", "content": "Continue"}, reply]
+        self.assertTrue(shadow.has_complete_history_prefix("sess-cold", items))
+        self.assertFalse(shadow.is_full_history_reset("sess-cold", items, {"previous_response_id": "resp_cold"}))
+
+    def test_full_history_reset_accepts_tools_from_same_request(self) -> None:
+        shadow = SessionShadowStore()
+        items = [
+            {"type": "message", "role": "user", "content": "Fix bug"},
+            {"type": "message", "role": "assistant", "content": "Working"},
+        ]
+        for i in range(6):
+            items.append({"type": "function_call", "call_id": f"call_{i}", "name": "read_file", "arguments": "{}"})
+            items.append({"type": "function_call_output", "call_id": f"call_{i}", "output": "line\n" * 80})
+        items.append({"type": "message", "role": "user", "content": "Continue"})
+        payload = {
+            "prompt_cache_key": "sess-tools",
+            "previous_response_id": "resp_old",
+            "tools": [{"type": "function", "name": "read_file"}],
+            "input": items,
+        }
+        self.assertTrue(shadow.is_full_history_reset("sess-tools", items, payload))
+        self.assertFalse(shadow.is_full_history_reset("sess-other", items, {}))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(
+                ledger_path=root / "ledger.jsonl",
+                cache_dir=root / "cache",
+                auto_rollover_enabled=False,
+                auto_compact_min_items=10,
+                auto_compact_min_chars=1_000,
+                auto_compact_tail_keep=2,
+            )
+            out, stats = _handle_responses_request_payload(
+                payload, len(json.dumps(payload).encode("utf-8")),
+                "https://chatgpt.com/backend-api/codex/responses", "mitm_ws",
+                cfg=cfg, store=FrozenPrefixStore(), tracker=ToolCallTracker(),
+                shadow=shadow, session_id="sess-tools",
+            )
+            self.assertTrue(stats["auto_compacted"])
+            self.assertNotIn("previous_response_id", out)
+            self.assertLess(len(json.dumps(out).encode("utf-8")), len(json.dumps(payload).encode("utf-8")))
+
+
+    def test_megabyte_replay_condenses_old_outputs_without_resetting_response(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(
+                ledger_path=root / "ledger.jsonl",
+                cache_dir=root / "cache",
+                auto_rollover_enabled=False,
+                auto_compact_min_items=40,
+                auto_compact_min_chars=140_000,
+                auto_compact_tail_keep=8,
+            )
+            items = [
+                {"type": "message", "role": "user", "content": "Fix bug"},
+                {"type": "message", "role": "assistant", "content": "Working"},
+            ]
+            for index in range(115):
+                call_id = f"call_{index}"
+                items.append({
+                    "type": "function_call", "call_id": call_id,
+                    "name": "read_file", "arguments": "{}",
+                })
+                items.append({
+                    "type": "function_call_output", "call_id": call_id,
+                    "output": (f"line {index}: repeated source text\n" * 500),
+                })
+            items.insert(10, {
+                "type": "function_call_output", "call_id": "pending",
+                "output": "fresh result\n" * 1000,
+            })
+            items.append({"type": "message", "role": "user", "content": "Continue"})
+            payload = {"previous_response_id": "resp_old", "input": items}
+            original_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            self.assertGreater(original_bytes, 1_000_000)
+            tracker = ToolCallTracker()
+            tracker.record_call("pending", "read_file", "{}", pending=True)
+            out, stats = _handle_responses_request_payload(
+                payload, original_bytes,
+                "https://chatgpt.com/backend-api/codex/responses", "mitm_ws",
+                cfg=cfg, store=FrozenPrefixStore(), tracker=tracker,
+                shadow=SessionShadowStore(), session_id="sess-replay",
+            )
+            self.assertTrue(stats["rewritten"])
+            self.assertEqual(out["previous_response_id"], "resp_old")
+            self.assertNotIn("tools", out)
+            self.assertEqual(len(out["input"]), len(items))
+            self.assertEqual(out["input"][10], items[10])
+            self.assertEqual(out["input"][-1], items[-1])
+            self.assertEqual(out["input"][2], items[2])
+            self.assertLess(len(out["input"][3]["output"]), len(items[3]["output"]))
+            self.assertLessEqual(
+                len(json.dumps(out, ensure_ascii=False).encode("utf-8")),
+                original_bytes * 0.8,
+            )
+            replay_row = json.loads(cfg.ledger_path.read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual(replay_row["strategy"], "replay:shadow-missing")
+
+    def test_reasoning_heavy_replay_accepts_moderate_tool_savings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(
+                ledger_path=root / "ledger.jsonl",
+                cache_dir=root / "cache",
+                auto_rollover_enabled=False,
+                auto_compact_min_items=40,
+                auto_compact_min_chars=140_000,
+                auto_compact_tail_keep=8,
+            )
+            items = []
+            for index in range(45):
+                call_id = f"call_{index}"
+                items.extend([
+                    {"type": "reasoning", "encrypted_content": "x" * 15_000},
+                    {"type": "function_call", "call_id": call_id, "name": "read_file", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": call_id, "output": "trace line\n" * 300},
+                ])
+            payload = {"previous_response_id": "resp_old", "input": items}
+            original_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            out, stats = _handle_responses_request_payload(
+                payload, original_bytes,
+                "https://chatgpt.com/backend-api/codex/responses", "mitm_ws",
+                cfg=cfg, store=FrozenPrefixStore(), tracker=ToolCallTracker(),
+                shadow=SessionShadowStore(), session_id="sess-replay",
+            )
+            new_bytes = len(json.dumps(out, ensure_ascii=False).encode("utf-8"))
+            self.assertTrue(stats["rewritten"])
+            self.assertLess(new_bytes, original_bytes * 0.9)
+            self.assertGreater(new_bytes, original_bytes * 0.8)
+            self.assertEqual(out["previous_response_id"], "resp_old")
+            self.assertEqual(out["input"][0], items[0])
+            self.assertEqual(out["input"][-1], items[-1])
+
+    def test_restart_empty_tracker_condenses_large_delta_without_session_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = root / "ledger.jsonl"
+            cfg = Config(
+                ledger_path=ledger,
+                cache_dir=root / "cache",
+                auto_rollover_enabled=False,
+                auto_compact_min_items=40,
+                auto_compact_min_chars=140_000,
+                auto_compact_tail_keep=8,
+            )
+            items = []
+            for index in range(25):
+                call_id = f"call_{index}"
+                items.extend([
+                    {"type": "function_call", "call_id": call_id, "name": "shell", "arguments": '{"command":"pytest"}'},
+                    {"type": "function_call_output", "call_id": call_id, "output": f"failure line {index}\n" * 400},
+                ])
+            payload = {"previous_response_id": "resp_old", "input": items}
+            original_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            out, stats = _handle_responses_request_payload(
+                payload,
+                original_bytes,
+                "https://chatgpt.com/backend-api/codex/responses",
+                "mitm_ws",
+                cfg=cfg,
+                store=FrozenPrefixStore(),
+                tracker=ToolCallTracker(),
+                shadow=SessionShadowStore(),
+                session_id="",
+            )
+            new_bytes = len(json.dumps(out, ensure_ascii=False).encode("utf-8"))
+            self.assertTrue(stats["rewritten"])
+            self.assertLess(new_bytes, original_bytes)
+            self.assertEqual(out["previous_response_id"], "resp_old")
+            self.assertEqual(out["input"][0], items[0])
+            self.assertLess(len(out["input"][1]["output"]), len(items[1]["output"]))
+            self.assertLess(len(out["input"][-1]["output"]), len(items[-1]["output"]))
+            rows = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(rows[-1]["status"], "delta-condensed")
+
+    def test_restart_empty_tracker_condenses_moderate_savings_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = root / "ledger.jsonl"
+            cfg = Config(
+                ledger_path=ledger,
+                cache_dir=root / "cache",
+                auto_rollover_enabled=False,
+                auto_compact_min_items=40,
+                auto_compact_min_chars=140_000,
+                auto_compact_tail_keep=8,
+            )
+            items = []
+            for index in range(50):
+                items.append({"type": "reasoning", "encrypted_content": f"r{index}_" + ("x" * 9_500)})
+                items.append({"type": "message", "role": "assistant", "content": f"step {index}"})
+            for index in range(3):
+                call_id = f"tail_{index}"
+                items.extend([
+                    {"type": "function_call", "call_id": call_id, "name": "shell", "arguments": '{"command":"rg foo"}'},
+                    {"type": "function_call_output", "call_id": call_id, "output": f"match {index}\n" * 900},
+                ])
+            payload = {"previous_response_id": "resp_old", "input": items}
+            original_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            self.assertGreater(original_bytes, 450_000)
+            out, stats = _handle_responses_request_payload(
+                payload,
+                original_bytes,
+                "https://chatgpt.com/backend-api/codex/responses",
+                "mitm_ws",
+                cfg=cfg,
+                store=FrozenPrefixStore(),
+                tracker=ToolCallTracker(),
+                shadow=SessionShadowStore(),
+                session_id="sess-restart",
+            )
+            new_bytes = len(json.dumps(out, ensure_ascii=False).encode("utf-8"))
+            self.assertTrue(stats["rewritten"])
+            self.assertLess(new_bytes, original_bytes)
+            self.assertEqual(out["previous_response_id"], "resp_old")
+            self.assertLess(len(out["input"][-1]["output"]), len(items[-1]["output"]))
+            rows = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(rows[-1]["status"], "delta-condensed")
 
 
 if __name__ == "__main__":

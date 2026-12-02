@@ -21,6 +21,7 @@ from codex_frostbyte.responses_summarizer import (
     FrozenPrefixStore,
     SessionShadowStore,
     ToolCallTracker,
+    _is_protected_protocol_item,
     compact_full_history_payload,
     summarize_delta_payload,
     summarize_responses_payload,
@@ -31,7 +32,7 @@ _STORE = FrozenPrefixStore(
     path=_CFG.cache_dir / "frozen-prefixes.json" if _CFG.cache_enabled else None,
 )
 _TRACKER = ToolCallTracker()
-_SHADOW = SessionShadowStore()
+_SHADOW = SessionShadowStore(state_dir=_CFG.cache_dir / "shadow")
 _FLOW_SESSION_IDS: OrderedDict[int, str] = OrderedDict()
 _FLOW_REQUEST_IDS: OrderedDict[int, deque[str]] = OrderedDict()
 
@@ -232,15 +233,28 @@ def _handle_responses_request_payload(
     working_payload = _apply_active_session_id(payload, active_sid) if sid_rotated else payload
 
     if working_payload.get("previous_response_id"):
+        replay_trimmed = False
+        replay_miss: list[str] = []
+        original_item_count = len(items)
+        if resolved_sid and active_cfg.rewrite_cached_history:
+            replay_cut = active_shadow.replay_cut(
+                resolved_sid, str(working_payload["previous_response_id"]), items,
+                miss_reason=replay_miss,
+            )
+            if replay_cut:
+                working_payload = dict(working_payload)
+                items = [it for it in items[:replay_cut] if _is_protected_protocol_item(it)] + items[replay_cut:]
+                working_payload["input"] = items
+                replay_trimmed = len(items) < original_item_count
         if (
             active_cfg.rewrite_cached_history
             and active_cfg.auto_compact_enabled
             and resolved_sid
-            and active_shadow.has_complete_history_prefix(resolved_sid, items)
             and (
                 len(items) >= active_cfg.auto_compact_min_items
                 or raw_bytes >= active_cfg.auto_compact_min_chars
             )
+            and active_shadow.is_full_history_reset(resolved_sid, items, working_payload)
         ):
             reset_payload, reset_stats = compact_full_history_payload(
                 working_payload,
@@ -281,29 +295,72 @@ def _handle_responses_request_payload(
             and it.get("type") in {"function_call_output", "custom_tool_call_output"}
             and active_tracker.is_pending(str(it.get("call_id") or ""))
         }
+        # A large replay without saved session context cannot drop
+        # previous_response_id. Condense old tool outputs only, preserving
+        # the response chain, instructions, calls, and pending outputs.
+        if (
+            active_cfg.rewrite_cached_history
+            and active_cfg.auto_compact_enabled
+            and resolved_sid
+            and len(items) >= active_cfg.auto_compact_min_items
+            and raw_bytes >= active_cfg.auto_compact_min_chars
+            and not active_shadow.should_preserve_cache(resolved_sid, active_cfg.auto_rollover_token_limit)
+        ):
+            replay_payload, replay_stats = summarize_responses_payload(
+                working_payload,
+                store=active_store,
+                tail_keep=active_cfg.auto_compact_tail_keep,
+                tool_outputs_only=True,
+                prune_completed_tools=True,
+                preserve_call_ids=pending_ids,
+            )
+            if replay_stats.get("rewritten"):
+                new_bytes = len(json.dumps(replay_payload, ensure_ascii=False).encode("utf-8"))
+                if new_bytes <= raw_bytes * 0.9:
+                    for call_id in pending_ids:
+                        active_tracker.mark_output_seen(call_id)
+                    active_shadow.record_request(resolved_sid, replay_payload)
+                    record_saving(
+                        active_cfg.ledger_path,
+                        source=source,
+                        command=url,
+                        original_bytes=raw_bytes,
+                        condensed_bytes=new_bytes,
+                        rewritten=True,
+                        input_items=len(items),
+                        status="ws-replay-tools-condensed",
+                        strategy=("replay:" + replay_miss[0]) if replay_miss else None,
+                        session_id=active_sid,
+                        request_id=request_id,
+                    )
+                    return replay_payload, replay_stats
         batch_payload, batch_stats = (working_payload, {"rewritten": False})
-        if active_cfg.rewrite_cached_history:
+        if active_cfg.rewrite_cached_history and len(items) == 1:
             batch_payload, batch_stats = summarize_responses_payload(
                 working_payload, store=active_store, tool_outputs_only=True
             )
-        # Only condense multi-item deltas when rewrite_cached_history is on or tracker
-        # confirmed the call_ids as newly returned from the server.
-        if len(items) == 1 or active_cfg.rewrite_cached_history:
-            new_payload, delta_stats = summarize_delta_payload(
-                batch_payload,
-                output_threshold=active_cfg.delta_output_threshold,
-                output_budget=active_cfg.delta_output_budget,
-                call_metadata=call_meta,
-                file_threshold=active_cfg.delta_file_threshold,
-                file_budget=active_cfg.delta_file_budget,
+        # Only condense multi-item deltas when tracker confirmed the call_ids
+        # as newly returned from the server; older items must retain cache identity.
+        # After a proxy restart, ToolCallTracker starts empty so pending_ids is
+        # empty; still condense oversized tool outputs on large multi-item payloads.
+        should_condense_delta = (
+            len(items) == 1
+            or bool(pending_ids)
+            or (
+                active_cfg.rewrite_cached_history
+                and (
+                    len(items) >= active_cfg.auto_compact_min_items
+                    or raw_bytes >= active_cfg.auto_compact_min_chars
+                )
             )
-        elif pending_ids:
+        )
+        if should_condense_delta:
             new_payload, delta_stats = summarize_delta_payload(
                 batch_payload,
                 output_threshold=active_cfg.delta_output_threshold,
                 output_budget=active_cfg.delta_output_budget,
                 call_metadata=call_meta,
-                only_call_ids=pending_ids,
+                only_call_ids=pending_ids if (len(items) > 1 and pending_ids) else None,
                 file_threshold=active_cfg.delta_file_threshold,
                 file_budget=active_cfg.delta_file_budget,
             )
@@ -314,7 +371,7 @@ def _handle_responses_request_payload(
             if isinstance(it, dict) and it.get("type") in {"function_call_output", "custom_tool_call_output"}:
                 active_tracker.mark_output_seen(str(it.get("call_id") or ""))
 
-        if batch_stats.get("rewritten") or delta_stats.get("rewritten"):
+        if replay_trimmed or batch_stats.get("rewritten") or delta_stats.get("rewritten"):
             active_shadow.record_request(resolved_sid, new_payload)
             serialized = json.dumps(new_payload, ensure_ascii=False)
             new_bytes = len(serialized.encode("utf-8"))
@@ -325,8 +382,9 @@ def _handle_responses_request_payload(
                 original_bytes=raw_bytes,
                 condensed_bytes=new_bytes,
                 rewritten=True,
-                input_items=len(items),
-                status="delta-batch-condensed" if batch_stats.get("rewritten") else "delta-condensed",
+                input_items=original_item_count,
+                status="delta-replay-trimmed" if replay_trimmed else ("delta-batch-condensed" if batch_stats.get("rewritten") else "delta-condensed"),
+                strategy=("replay:" + replay_miss[0]) if replay_miss else None,
                 session_id=active_sid,
                 request_id=request_id,
             )
@@ -354,7 +412,7 @@ def _handle_responses_request_payload(
     elif (
         active_cfg.auto_compact_enabled
         and resolved_sid
-        and raw_bytes < active_cfg.auto_rollover_token_limit * 3
+        and raw_bytes < active_cfg.auto_rollover_token_limit * 16
         and active_shadow.should_preserve_cache(resolved_sid, active_cfg.auto_rollover_token_limit)
     ):
         new_payload, stats = working_payload, {"rewritten": False, "saved_chars": 0, "cache_preserved": True}

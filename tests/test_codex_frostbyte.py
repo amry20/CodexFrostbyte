@@ -152,7 +152,7 @@ class TestInstaller(unittest.TestCase):
 
 
 class TestResponsesSummarizer(unittest.TestCase):
-    def test_delta_batch_condenses_old_tool_outputs_only(self) -> None:
+    def test_delta_batch_keeps_old_tool_outputs_for_cache(self) -> None:
         output = "\n".join(f"log row {i}: ok" for i in range(200))
         items = [
             {"type": "function_call_output", "call_id": f"call_{i}", "output": output}
@@ -169,12 +169,10 @@ class TestResponsesSummarizer(unittest.TestCase):
                 cfg=Config(ledger_path=ledger, rewrite_cached_history=True),
                 store=FrozenPrefixStore(),
             )
-            self.assertTrue(stats["rewritten"])
-            self.assertIsNotNone(rewritten)
+            self.assertFalse(stats["rewritten"])
+            self.assertIsNone(rewritten)
             self.assertEqual(payload["input"], items)
-            self.assertLess(len(rewritten["input"][0]["output"]), len(output))
-            self.assertLess(len(rewritten["input"][-1]["output"]), len(output))
-            self.assertIn('"status": "delta-batch-condensed"', ledger.read_text(encoding="utf-8"))
+            self.assertIn('"status": "delta-passthrough"', ledger.read_text(encoding="utf-8"))
 
     def test_opt_out_keeps_multi_item_history_and_full_history_unchanged(self) -> None:
         output = "\n".join(f"log row {i}: ok" for i in range(200))

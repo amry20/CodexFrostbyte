@@ -192,8 +192,9 @@ def condense_tool_text(
     for node, key, _ in fields:
         node[key] = ""
     base = len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
-    if base >= budget:
-        return text
+    # JSON wrappers can exceed a per-part budget before any output text is added.
+    # Keep the wrapper intact and still give each text field room for a summary.
+    budget = max(budget, base + 80 * len(fields))
     field_budget = max(1, (budget - base) // len(fields))
     for _ in range(12):
         for node, key, original in fields:
@@ -392,6 +393,11 @@ def _is_protected_protocol_item(item: Any) -> bool:
     return False
 
 
+def _replay_item_hash(item: dict[str, Any]) -> str:
+    stable = {key: item[key] for key in ("type", "id", "role", "content", "input", "output", "call_id", "name") if key in item}
+    return hashlib.sha256(json.dumps(stable, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
 def _condense_item(
     item: Any,
     *,
@@ -464,6 +470,58 @@ def _condense_item(
     return item
 
 
+def _prune_completed_tool_pairs(items: list[Any], preserve_call_ids: set[str]) -> list[Any]:
+    """Replace only completed, acknowledged tool pairs with stable short records."""
+    last_assistant = max(
+        (i for i, item in enumerate(items) if isinstance(item, dict)
+         and item.get("type") == "message" and item.get("role") == "assistant"
+         and _extract_item_plain_text(item)),
+        default=-1,
+    )
+    calls: dict[str, list[int]] = {}
+    outputs: dict[str, list[int]] = {}
+    for i, item in enumerate(items[:last_assistant]):
+        if not isinstance(item, dict):
+            continue
+        call_id = str(item.get("call_id") or "")
+        if not call_id or call_id in preserve_call_ids:
+            continue
+        if item.get("type") in {"function_call", "custom_tool_call"}:
+            calls.setdefault(call_id, []).append(i)
+        elif item.get("type") in {"function_call_output", "custom_tool_call_output"}:
+            outputs.setdefault(call_id, []).append(i)
+
+    replacements: dict[int, dict[str, Any]] = {}
+    removed: set[int] = set()
+    for call_id, call_positions in calls.items():
+        output_positions = outputs.get(call_id, [])
+        if len(call_positions) != 1 or len(output_positions) != 1:
+            continue
+        call_index, output_index = call_positions[0], output_positions[0]
+        if call_index >= output_index:
+            continue
+        call, output = items[call_index], items[output_index]
+        name = str(call.get("name") or "")[:80]
+        args = call.get("arguments") if "arguments" in call else call.get("input", "")
+        command = extract_command_from_args(name, args)[:120]
+        sample, size = _output_text_sample(output)
+        condensed = condense_tool_text(sample, 160, tool_name=name, command=command)
+        detail = _WS_RE.sub(" ", condensed).strip()[:200]
+        summary = f"[FROSTBYTE_TOOL_SUMMARY] {name or 'tool'}"
+        if command and command != name:
+            summary += f": {command}"
+        summary += f"; output_chars={size}"
+        if detail:
+            summary += f"; {detail}"
+        replacements[call_index] = {
+            "type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": summary}],
+        }
+        removed.add(output_index)
+
+    return [replacements.get(i, item) for i, item in enumerate(items) if i not in removed]
+
+
 def summarize_responses_payload(
     payload: dict[str, Any],
     *,
@@ -477,6 +535,8 @@ def summarize_responses_payload(
     response_budget: int = DEFAULT_RESPONSE_BUDGET,
     text_threshold: int = DEFAULT_TEXT_THRESHOLD,
     tool_outputs_only: bool = False,
+    prune_completed_tools: bool = False,
+    preserve_call_ids: set[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Condense old `input` items in an OpenAI Responses API payload with frozen-prefix stability."""
     items = payload.get("input")
@@ -496,7 +556,10 @@ def summarize_responses_payload(
 
     best_k = 0
     best_prefix: list[Any] | None = None
-    cache_suffix = ":tools" if tool_outputs_only else ":full"
+    cache_suffix = ":tools-pruned" if prune_completed_tools else (":tools" if tool_outputs_only else ":full")
+    if preserve_call_ids:
+        protected_ids = json.dumps(sorted(preserve_call_ids), ensure_ascii=False)
+        cache_suffix += ":protected:" + hashlib.sha256(protected_ids.encode("utf-8")).hexdigest()
     for k in range(target_k, 0, -1):
         hit = active_store.get(hashes[k - 1] + cache_suffix)
         if hit is not None:
@@ -516,10 +579,16 @@ def summarize_responses_payload(
     if should_extend:
         new_prefix = [
             _condense_item(it, response_budget=response_budget, text_threshold=text_threshold)
-            if not tool_outputs_only or (isinstance(it, dict) and it.get("type") in {"function_call_output", "custom_tool_call_output"})
+            if not tool_outputs_only or (
+                isinstance(it, dict)
+                and it.get("type") in {"function_call_output", "custom_tool_call_output"}
+                and (not preserve_call_ids or str(it.get("call_id") or "") not in preserve_call_ids)
+            )
             else it
             for it in items[:target_k]
         ]
+        if prune_completed_tools:
+            new_prefix = _prune_completed_tool_pairs(new_prefix, preserve_call_ids or set())
         active_store.put(hashes[target_k - 1] + cache_suffix, new_prefix)
         final_items = new_prefix + items[target_k:]
     else:
@@ -958,11 +1027,91 @@ def _tool_action_sig(item: Any) -> str:
 class SessionShadowStore:
     """Track per-session shadow history and token usage to enable automatic session rollover."""
 
-    def __init__(self, max_sessions: int = 64, max_items_per_session: int = 400) -> None:
+    def __init__(
+        self,
+        max_sessions: int = 64,
+        max_items_per_session: int = 400,
+        state_dir: Path | str | None = None,
+    ) -> None:
         self._max_sessions = max_sessions
         self._max_items = max_items_per_session
+        self._state_dir = Path(state_dir) if state_dir is not None else None
         self._sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._alias_to_orig: dict[str, str] = {}
+
+    def _context_path(self, session_id: str) -> Path | None:
+        if self._state_dir is None or not session_id:
+            return None
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", session_id).strip("._") or "default"
+        return self._state_dir / f"{safe[:80]}_{hashlib.sha256(session_id.encode('utf-8')).hexdigest()[:12]}.json"
+
+    def _load_persisted(self, sid: str, entry: dict[str, Any]) -> None:
+        path = self._context_path(sid)
+        if path is None or not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        if data.get("instructions") and not entry.get("instructions"):
+            entry["instructions"] = data["instructions"]
+        if data.get("tools") and not entry.get("tools"):
+            entry["tools"] = data["tools"]
+        if data.get("pinned_goal") and not entry.get("pinned_goal"):
+            entry["pinned_goal"] = str(data["pinned_goal"])
+        if data.get("active_session_id"):
+            entry["active_session_id"] = str(data["active_session_id"])
+        if isinstance(data.get("epoch"), int):
+            entry["epoch"] = data["epoch"]
+        replay = data.get("last_response")
+        if isinstance(replay, dict) and isinstance(replay.get("id"), str) and isinstance(replay.get("output_hash"), str):
+            entry["last_response"] = replay
+        recent = data.get("recent_responses")
+        if isinstance(recent, list):
+            entry["recent_responses"] = [
+                item for item in recent[-128:]
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
+                and isinstance(item.get("output_hash"), str)
+            ]
+        if replay and not entry.get("recent_responses"):
+            entry["recent_responses"] = [replay]
+
+    def _persist_context(self, sid: str) -> None:
+        if self._state_dir is None or not sid or sid == "default":
+            return
+        resolved = self.resolve_orig_session_id(sid)
+        entry = self._sessions.get(resolved)
+        path = self._context_path(resolved)
+        if entry is None or path is None:
+            return
+        if not entry.get("instructions") and not entry.get("tools") and not entry.get("pinned_goal") and not entry.get("last_response") and not entry.get("recent_responses"):
+            return
+        try:
+            self._state_dir.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "orig_session_id": resolved,
+                "active_session_id": entry.get("active_session_id") or resolved,
+                "epoch": int(entry.get("epoch") or 0),
+                "pinned_goal": entry.get("pinned_goal") or "",
+                "instructions": entry.get("instructions"),
+                "tools": entry.get("tools"),
+                "last_response": entry.get("last_response"),
+                "recent_responses": entry.get("recent_responses", []),
+            }
+            tmp_fd, tmp_name = tempfile.mkstemp(prefix=".shadow_", suffix=".tmp", dir=str(self._state_dir))
+            try:
+                with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, ensure_ascii=False)
+                os.replace(tmp_name, path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+        except Exception:
+            pass
 
     def resolve_orig_session_id(self, session_id: str) -> str:
         sid = session_id or ""
@@ -991,7 +1140,10 @@ class SessionShadowStore:
                 "pinned_goal": "",
                 "pending_rollover": None,
                 "last_rollover_report": None,
+                "last_response": None,
             }
+            if sid != "default":
+                self._load_persisted(sid, entry)
             self._sessions[sid] = entry
             while len(self._sessions) > self._max_sessions:
                 evicted_sid, _ = self._sessions.popitem(last=False)
@@ -1000,11 +1152,23 @@ class SessionShadowStore:
             self._sessions.move_to_end(sid)
         return entry
 
+    def _get_or_load(self, session_id: str) -> dict[str, Any] | None:
+        if not session_id:
+            return None
+        resolved = self.resolve_orig_session_id(session_id)
+        entry = self._sessions.get(resolved)
+        if entry is not None:
+            return entry
+        path = self._context_path(resolved)
+        if path is not None and path.is_file():
+            return self._ensure(resolved)
+        return None
+
     def active_session_id(self, orig_session_id: str) -> str:
         if not orig_session_id:
             return ""
         resolved = self.resolve_orig_session_id(orig_session_id)
-        entry = self._sessions.get(resolved)
+        entry = self._get_or_load(resolved)
         if entry is None:
             return orig_session_id
         return str(entry.get("active_session_id") or resolved)
@@ -1034,19 +1198,105 @@ class SessionShadowStore:
         history = entry["history_items"]
         return bool(history) and len(items) > len(history) and items[: len(history)] == history
 
+    def is_full_history_reset(self, session_id: str, items: list[Any], payload: dict[str, Any] | None = None) -> bool:
+        """Detect a full-history resend even when shadow history was condensed or incomplete."""
+        if len(items) < 4:
+            return False
+        entry = self._get_or_load(session_id)
+        has_context = bool(
+            (isinstance(payload, dict) and payload.get("instructions"))
+            or (isinstance(entry, dict) and entry.get("instructions"))
+            or (isinstance(payload, dict) and payload.get("tools"))
+            or (isinstance(entry, dict) and entry.get("tools"))
+        )
+        if not has_context:
+            return False
+        if self.has_complete_history_prefix(session_id, items):
+            return True
+        has_prior_model_turn = False
+        has_user_or_output = False
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            itype = it.get("type")
+            role = it.get("role")
+            if itype in {"function_call", "custom_tool_call", "reasoning", "compaction"} or (
+                itype == "message" and role in {"assistant", "developer", "system"}
+            ):
+                has_prior_model_turn = True
+            elif itype in {"function_call_output", "custom_tool_call_output"} or (
+                itype == "message" and role == "user"
+            ):
+                has_user_or_output = True
+            if has_prior_model_turn and has_user_or_output:
+                return True
+        return False
+
+    def replay_cut(
+        self, session_id: str, previous_response_id: str, items: list[Any],
+        miss_reason: list[str] | None = None,
+    ) -> int:
+        """Find a replayed response item already covered by previous_response_id."""
+        entry = self._get_or_load(session_id)
+        if not isinstance(entry, dict):
+            if miss_reason is not None:
+                miss_reason.append("shadow-missing")
+            return 0
+        recent = entry.get("recent_responses") or [entry.get("last_response")]
+        replay = next((item for item in reversed(recent) if isinstance(item, dict) and item.get("id") == previous_response_id), None)
+        if replay is None:
+            if miss_reason is not None:
+                miss_reason.append("response-id-missing")
+            return 0
+        expected = replay.get("output_hash")
+        output_id = replay.get("output_id")
+        output_type = replay.get("output_type")
+        if not (isinstance(expected, str) and expected) and not (isinstance(output_id, str) and output_id):
+            if miss_reason is not None:
+                miss_reason.append("anchor-missing")
+            return 0
+        output_seen = False
+        for index in range(len(items) - 2, -1, -1):
+            item = items[index]
+            if not isinstance(item, dict):
+                continue
+            if (
+                isinstance(output_id, str) and output_id
+                and item.get("id") == output_id and item.get("type") == output_type
+                and replay.get("stable_hash") == _replay_item_hash(item)
+            ):
+                return index + 1
+            if isinstance(output_id, str) and output_id and item.get("id") == output_id and item.get("type") == output_type:
+                output_seen = True
+            actual = hashlib.sha256(json.dumps(item, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+            if actual == expected:
+                return index + 1
+        if miss_reason is not None:
+            miss_reason.append("anchor-content-changed" if output_seen else "anchor-item-missing")
+        return 0
+
     def record_request(self, orig_session_id: str, payload: dict[str, Any]) -> None:
         if not orig_session_id or not isinstance(payload, dict):
             return
         entry = self._ensure(orig_session_id)
+        ctx_dirty = False
         if payload.get("instructions"):
-            entry["instructions"] = payload["instructions"]
+            if entry.get("instructions") != payload["instructions"]:
+                entry["instructions"] = payload["instructions"]
+                ctx_dirty = True
         if payload.get("tools"):
-            entry["tools"] = payload["tools"]
+            if entry.get("tools") != payload["tools"]:
+                entry["tools"] = payload["tools"]
+                ctx_dirty = True
         items = payload.get("input")
         if not isinstance(items, list):
+            if ctx_dirty:
+                self._persist_context(orig_session_id)
             return
         copied = [copy.deepcopy(it) for it in items if isinstance(it, dict)]
         if not copied:
+            if ctx_dirty:
+                self._persist_context(orig_session_id)
             return
         if not entry.get("pinned_goal"):
             for it in copied:
@@ -1054,7 +1304,10 @@ class SessionShadowStore:
                     txt = _WS_RE.sub(" ", _extract_item_plain_text(it)).strip()
                     if txt and not txt.startswith("[FROSTBYTE_AUTO_COMPACT"):
                         entry["pinned_goal"] = txt[:220]
+                        ctx_dirty = True
                         break
+        if ctx_dirty:
+            self._persist_context(orig_session_id)
         if payload.get("previous_response_id"):
             if entry["awaiting_response"]:
                 entry["history_complete"] = False
@@ -1075,6 +1328,23 @@ class SessionShadowStore:
         pending = entry.get("pending_rollover")
         output_items = resp_obj.get("output")
         if isinstance(output_items, list):
+            response_id = resp_obj.get("id")
+            replay_items = [it for it in output_items if isinstance(it, dict) and it.get("type") != "reasoning"]
+            if isinstance(response_id, str) and response_id and replay_items:
+                output_hash = hashlib.sha256(json.dumps(replay_items[-1], sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+                replay = {
+                    "id": response_id,
+                    "output_hash": output_hash,
+                    "output_id": replay_items[-1].get("id"),
+                    "output_type": replay_items[-1].get("type"),
+                    "stable_hash": _replay_item_hash(replay_items[-1]),
+                }
+                entry["last_response"] = replay
+                recent = entry.setdefault("recent_responses", [])
+                recent[:] = [item for item in recent if item.get("id") != response_id]
+                recent.append(replay)
+                del recent[:-128]
+                self._persist_context(orig_session_id)
             entry["awaiting_response"] = False
             pre_sigs = pending.get("pre_tool_actions") if isinstance(pending, dict) else None
             for it in output_items:
@@ -1118,8 +1388,7 @@ class SessionShadowStore:
         """Populate missing instructions/tools from cached session shadow state."""
         if not orig_session_id or not isinstance(payload, dict):
             return
-        resolved = self.resolve_orig_session_id(orig_session_id)
-        entry = self._sessions.get(resolved)
+        entry = self._get_or_load(orig_session_id)
         if not isinstance(entry, dict):
             return
         if not payload.get("instructions") and entry.get("instructions"):
@@ -1148,8 +1417,7 @@ class SessionShadowStore:
     ) -> bool:
         if not orig_session_id or token_limit <= 0:
             return False
-        resolved = self.resolve_orig_session_id(orig_session_id)
-        entry = self._sessions.get(resolved)
+        entry = self._get_or_load(orig_session_id)
         if entry is None:
             return False
         if payload and payload.get("previous_response_id"):
@@ -1157,6 +1425,8 @@ class SessionShadowStore:
                 return False
         return (
             int(entry.get("last_input_tokens") or 0) >= token_limit
+            and bool(entry.get("history_complete"))
+            and not entry.get("awaiting_response")
             and len(entry.get("history_items") or []) >= 2
         )
 
@@ -1215,6 +1485,7 @@ class SessionShadowStore:
         new_sid = f"{orig_sid}-fb{entry['epoch']}"
         entry["active_session_id"] = new_sid
         self._alias_to_orig[new_sid] = orig_sid
+        self._persist_context(orig_sid)
         prev_tokens = int(entry.get("last_input_tokens") or 0)
         entry["last_input_tokens"] = 0
         entry["history_items"] = [copy.deepcopy(it) for it in new_input]
