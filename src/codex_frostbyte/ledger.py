@@ -28,6 +28,7 @@ def record_saving(
     exit_code: int | None = None,
     strategy: str | None = None,
     status: str = "",
+    request_id: str = "",
 ) -> None:
     """Append a single savings or telemetry event to the JSONL ledger."""
     try:
@@ -64,6 +65,8 @@ def record_saving(
             entry["strategy"] = strategy[:40]
         if status:
             entry["status"] = status
+        if request_id:
+            entry["request_id"] = request_id
         with ledger_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except OSError:

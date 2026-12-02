@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import socket
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -163,6 +163,9 @@ def collect_metrics(config: Config, mitm_port: int = 8083) -> dict[str, Any]:
     cli_commands = mitm_requests = mitm_rewrites = 0
     usage_turns = prompt_tokens = cached_tokens = output_tokens = reasoning_tokens = 0
     reasoning_available = False
+    pending_requests: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    paired_usage = {"responses": 0, "rewritten_responses": 0, "rewritten_uncached_tokens": 0,
+                    "passthrough_responses": 0, "passthrough_uncached_tokens": 0}
 
     if config.ledger_path.is_file():
         with config.ledger_path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -199,13 +202,21 @@ def collect_metrics(config: Config, mitm_port: int = 8083) -> dict[str, Any]:
                     mitm_rewrites += bool(row.get("rewritten"))
                     mitm_raw += raw
                     mitm_out += out
+                    request_id = str(row.get("request_id") or "")
+                    if request_id:
+                        pending_requests[request_id] = {
+                            "rewritten": bool(row.get("rewritten")),
+                            "status": str(row.get("status") or "passthrough"),
+                        }
+                        if len(pending_requests) > 2048:
+                            pending_requests.popitem(last=False)
                     mitm_recent.append({
                         "ts": row.get("ts"), "messages": int(row.get("input_items") or 0),
                         "raw_bytes": raw, "out_bytes": out,
                         "status": str(row.get("status") or "passthrough"),
                         "rewritten": bool(row.get("rewritten")),
                     })
-                elif source == "mitm_usage":
+                elif source == "mitm_usage" and str(row.get("status") or "") != "rollover-measured":
                     usage_turns += 1
                     prompt = int(row.get("prompt_tokens") or 0)
                     cached = int(row.get("cached_tokens") or 0)
@@ -216,12 +227,20 @@ def collect_metrics(config: Config, mitm_port: int = 8083) -> dict[str, Any]:
                     output_tokens += output
                     reasoning_tokens += reasoning
                     reasoning_available |= "reasoning_tokens" in row
+                    request_id = str(row.get("request_id") or "")
+                    matched = pending_requests.pop(request_id, None) if request_id else None
+                    if matched is not None:
+                        paired_usage["responses"] += 1
+                        kind = "rewritten" if matched["rewritten"] else "passthrough"
+                        paired_usage[f"{kind}_responses"] += 1
+                        paired_usage[f"{kind}_uncached_tokens"] += max(0, prompt - cached)
                     usage_recent.append({
                         "ts": row.get("ts"), "model": str(row.get("model") or "-"),
                         "prompt_tokens": prompt, "cached_tokens": cached,
                         "uncached_tokens": max(0, prompt - cached),
                         "output_tokens": output, "reasoning_tokens": reasoning,
                         "reasoning_available": "reasoning_tokens" in row,
+                        "request_status": matched["status"] if matched else None,
                     })
 
     home = codex_home()
@@ -244,6 +263,7 @@ def collect_metrics(config: Config, mitm_port: int = 8083) -> dict[str, Any]:
         "reasoning_available": reasoning_available,
         "avg_output_per_turn": round(output_tokens / usage_turns) if usage_turns else 0,
         "cache_hit_pct": round(100 * cached_tokens / prompt_tokens, 1) if prompt_tokens else 0,
+        "paired": paired_usage,
         "recent": list(reversed(usage_recent)),
     }
     return {

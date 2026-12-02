@@ -12,16 +12,24 @@ from codex_frostbyte.condenser import condense
 from codex_frostbyte.config import Config
 from codex_frostbyte.content_filters import (
     classify_tool_output,
+    condense_by_kind,
     filter_diff_output,
     filter_file_output,
     filter_log_output,
     filter_search_output,
+    filter_web_output,
 )
 from codex_frostbyte.experiments import record_experiment, summarize_experiments
 from codex_frostbyte.handoff import read_session_telemetry
-from codex_frostbyte.mitm_addon import _handle_responses_request_payload
+from codex_frostbyte.mitm_addon import (
+    _completed_request,
+    _handle_responses_request_payload,
+    _record_usage_from_event,
+    _remember_request,
+)
 from codex_frostbyte.responses_summarizer import (
     FrozenPrefixStore,
+    SessionShadowStore,
     ToolCallTracker,
     _condense_item,
     compact_full_history_payload,
@@ -115,8 +123,87 @@ class TestContentFilters(unittest.TestCase):
         self.assertIn("-    old_flag = False", out)
         self.assertIn("+    new_flag = True", out)
 
+    def test_web_filter_strips_html_scripts_and_styles(self) -> None:
+        html = (
+            "<!DOCTYPE html><html><head><title>Docs</title>"
+            "<style>body { color: red; }</style>"
+            "<script>console.log('noise');</script></head>"
+            "<body><h1>API Reference</h1><p>Use <code>GET /items</code> to list items.</p>"
+            "<div>Footer info</div></body></html>"
+        )
+        self.assertEqual(classify_tool_output(html, tool_name="web_fetch"), "web")
+        self.assertEqual(classify_tool_output("ok", command="curl -s https://example.com"), "web")
+        self.assertEqual(classify_tool_output(html), "web")
+
+        out, kind, _omitted = condense_by_kind(html, budget_chars=500, tool_name="web_fetch")
+        self.assertEqual(kind, "web")
+        self.assertIn("Docs", out)
+        self.assertIn("API Reference", out)
+        self.assertIn("Use GET /items to list items.", out)
+        self.assertNotIn("console.log", out)
+        self.assertNotIn("color: red", out)
+        self.assertNotIn("<h1>", out)
+
 
 class TestTrackerDeltaAndAutoCompact(unittest.TestCase):
+    def test_cached_full_history_waits_until_cache_is_cold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(
+                ledger_path=root / "ledger.jsonl",
+                cache_dir=root / "cache",
+                auto_rollover_enabled=False,
+                auto_compact_min_items=10,
+                auto_compact_min_chars=1_000,
+                auto_compact_tail_keep=2,
+            )
+            shadow = SessionShadowStore()
+            items = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Start"}]}]
+            for i in range(6):
+                items.extend([
+                    {"type": "function_call", "call_id": f"c{i}", "name": "read_file", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": f"c{i}", "output": "line\n" * 100},
+                ])
+            items.append({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Summarize"}]})
+            payload = {"model": "gpt-5.4", "prompt_cache_key": "cache-test", "input": items}
+            raw_bytes = len(json.dumps(payload).encode("utf-8"))
+            shadow.record_response("cache-test", {"usage": {"input_tokens": 30_000, "input_tokens_details": {"cached_tokens": 29_000}}})
+            out, stats = _handle_responses_request_payload(
+                payload, raw_bytes, "https://chatgpt.com/backend-api/codex/responses", "mitm_http",
+                cfg=cfg, store=FrozenPrefixStore(), tracker=ToolCallTracker(), shadow=shadow,
+                session_id="cache-test",
+            )
+            self.assertIsNone(out)
+            self.assertTrue(stats["cache_preserved"])
+            shadow.record_response("cache-test", {"usage": {"input_tokens": 30_000, "input_tokens_details": {"cached_tokens": 0}}})
+            out, stats = _handle_responses_request_payload(
+                payload, raw_bytes, "https://chatgpt.com/backend-api/codex/responses", "mitm_http",
+                cfg=cfg, store=FrozenPrefixStore(), tracker=ToolCallTracker(), shadow=shadow,
+                session_id="cache-test",
+            )
+            self.assertIsNotNone(out)
+            self.assertTrue(stats.get("rewritten"))
+
+    def test_request_id_pairs_usage_without_session_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(ledger_path=root / "ledger.jsonl", cache_dir=root / "cache")
+            flow = object()
+            request_id = _remember_request(flow)
+            _handle_responses_request_payload(
+                {"input": [{"type": "message", "role": "user", "content": []}]}, 100,
+                "https://chatgpt.com/backend-api/codex/responses", "mitm_http",
+                cfg=cfg, shadow=SessionShadowStore(), request_id=request_id,
+            )
+            _record_usage_from_event(
+                {"type": "response.completed", "response": {"usage": {"input_tokens": 120, "output_tokens": 5}}},
+                "https://chatgpt.com/backend-api/codex/responses", "mitm_usage",
+                cfg=cfg, shadow=SessionShadowStore(), request_id=_completed_request(flow),
+            )
+            rows = [json.loads(line) for line in cfg.ledger_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([row["request_id"] for row in rows], [request_id, request_id])
+            self.assertEqual(rows[-1]["prompt_tokens"], 120)
+
     def test_delta_file_threshold_protects_medium_files_from_truncation(self) -> None:
         medium_file = "\n".join(f"def fn_{i}():\n    return {i}" for i in range(160))
         self.assertGreater(len(medium_file), 3500)
@@ -355,6 +442,298 @@ class TestRereadTelemetry(unittest.TestCase):
             self.assertEqual(entry["reread_count"], 1)
             summary = summarize_experiments(ledger)
             self.assertEqual(summary["groups"]["baseline"]["avg_reread_count"], 1.0)
+
+
+class TestAutoSessionRollover(unittest.TestCase):
+    def test_auto_rollover_rotates_session_with_summary_and_keeps_new_sid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(
+                ledger_path=root / "ledger.jsonl",
+                cache_dir=root / "cache",
+                auto_rollover_enabled=True,
+                auto_rollover_token_limit=50_000,
+                auto_rollover_tail_keep=2,
+            )
+            store = FrozenPrefixStore()
+            tracker = ToolCallTracker()
+            shadow = SessionShadowStore()
+
+            turn1 = {
+                "model": "gpt-5.4",
+                "prompt_cache_key": "sess-1",
+                "instructions": "You are Codex.",
+                "tools": [{"type": "function", "name": "read_file"}],
+                "input": [
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Inspect auth.py"}]},
+                ],
+            }
+            out1, st1 = _handle_responses_request_payload(
+                turn1, 200, "https://chatgpt.com/backend-api/codex/responses", "mitm_http",
+                cfg=cfg, store=store, tracker=tracker, shadow=shadow, session_id="sess-1",
+            )
+            self.assertIsNone(out1)
+            self.assertFalse(st1["rewritten"])
+
+            _record_usage_from_event(
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_1",
+                        "model": "gpt-5.4",
+                        "usage": {"input_tokens": 55_000, "input_tokens_details": {"cached_tokens": 10_000}, "output_tokens": 200},
+                        "output": [
+                            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checking file."}]},
+                            {"type": "function_call", "call_id": "call_1", "name": "read_file", "arguments": '{"path":"auth.py"}'},
+                        ],
+                    },
+                },
+                "https://chatgpt.com/backend-api/codex/responses",
+                "mitm_usage",
+                cfg=cfg,
+                shadow=shadow,
+                session_id="sess-1",
+            )
+
+            # Next delta turn triggers rollover because last_input_tokens (55_000) >= 50_000
+            turn2 = {
+                "model": "gpt-5.4",
+                "prompt_cache_key": "sess-1",
+                "previous_response_id": "resp_1",
+                "input": [
+                    {"type": "function_call_output", "call_id": "call_1", "output": "def login(): return True"},
+                ],
+            }
+            out2, st2 = _handle_responses_request_payload(
+                turn2, 150, "https://chatgpt.com/backend-api/codex/responses", "mitm_http",
+                cfg=cfg, store=store, tracker=tracker, shadow=shadow, session_id="sess-1",
+            )
+            self.assertIsNotNone(out2)
+            assert out2 is not None
+            self.assertTrue(st2.get("rolled_over"))
+            self.assertEqual(st2.get("new_session_id"), "sess-1-fb1")
+            self.assertNotIn("previous_response_id", out2)
+            self.assertEqual(out2.get("prompt_cache_key"), "sess-1-fb1")
+            self.assertEqual(out2.get("instructions"), "You are Codex.")
+            self.assertEqual(out2.get("tools"), [{"type": "function", "name": "read_file"}])
+            # Digest message + function_call + function_call_output kept safely
+            joined = json.dumps(out2["input"])
+            self.assertIn("[FROSTBYTE_AUTO_COMPACT", joined)
+            self.assertIn("call_1", joined)
+
+            # Subsequent delta turn from client still sending sess-1 gets routed to sess-1-fb1
+            turn3 = {
+                "model": "gpt-5.4",
+                "prompt_cache_key": "sess-1",
+                "previous_response_id": "resp_2",
+                "input": [
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Continue"}]},
+                ],
+            }
+            out3, st3 = _handle_responses_request_payload(
+                turn3, 100, "https://chatgpt.com/backend-api/codex/responses", "mitm_http",
+                cfg=cfg, store=store, tracker=tracker, shadow=shadow, session_id="sess-1",
+            )
+            self.assertIsNotNone(out3)
+            assert out3 is not None
+            self.assertEqual(out3.get("prompt_cache_key"), "sess-1-fb1")
+            self.assertEqual(out3.get("previous_response_id"), "resp_2")
+
+    def test_rollover_pins_primary_goal_files_and_measures_post_rollover_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(
+                ledger_path=root / "ledger.jsonl",
+                cache_dir=root / "cache",
+                auto_rollover_enabled=True,
+                auto_rollover_token_limit=50_000,
+                auto_rollover_tail_keep=1,
+            )
+            store = FrozenPrefixStore()
+            tracker = ToolCallTracker()
+            shadow = SessionShadowStore()
+
+            turn1 = {
+                "model": "gpt-5.4",
+                "prompt_cache_key": "sess-pin",
+                "instructions": "You are Codex.",
+                "tools": [{"type": "function", "name": "read_file"}, {"type": "function", "name": "edit_file"}],
+                "input": [
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Primary task: fix login bug"}]},
+                    {"type": "function_call", "call_id": "c_read", "name": "read_file", "arguments": '{"path":"src/auth.py"}'},
+                    {"type": "function_call_output", "call_id": "c_read", "output": "def login(): pass"},
+                    {"type": "function_call", "call_id": "c_edit", "name": "edit_file", "arguments": '{"path":"src/session.py"}'},
+                    {"type": "function_call_output", "call_id": "c_edit", "output": "ok"},
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Updated session.py"}]},
+                ],
+            }
+            _handle_responses_request_payload(
+                turn1, 400, "https://chatgpt.com/backend-api/codex/responses", "mitm_http",
+                cfg=cfg, store=store, tracker=tracker, shadow=shadow, session_id="sess-pin",
+            )
+            _record_usage_from_event(
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_p1",
+                        "model": "gpt-5.4",
+                        "usage": {"input_tokens": 60_000, "output_tokens": 120},
+                        "output": [],
+                    },
+                },
+                "https://chatgpt.com/backend-api/codex/responses",
+                "mitm_usage",
+                cfg=cfg,
+                shadow=shadow,
+                session_id="sess-pin",
+            )
+
+            turn2 = {
+                "model": "gpt-5.4",
+                "prompt_cache_key": "sess-pin",
+                "previous_response_id": "resp_p1",
+                "input": [
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Now verify tests"}]},
+                ],
+            }
+            out2, st2 = _handle_responses_request_payload(
+                turn2, 120, "https://chatgpt.com/backend-api/codex/responses", "mitm_http",
+                cfg=cfg, store=store, tracker=tracker, shadow=shadow, session_id="sess-pin",
+            )
+            self.assertIsNotNone(out2)
+            assert out2 is not None
+            self.assertTrue(st2.get("rolled_over"))
+            joined = json.dumps(out2["input"])
+            self.assertIn("Primary goal:", joined)
+            self.assertIn("Primary task: fix login bug", joined)
+            self.assertIn("Modified files:", joined)
+            self.assertIn("src/session.py", joined)
+            self.assertIn("Inspected files:", joined)
+            self.assertIn("src/auth.py", joined)
+
+            # Post-rollover response records token reduction and repeated tool call count
+            _record_usage_from_event(
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_p2",
+                        "model": "gpt-5.4",
+                        "usage": {"input_tokens": 12_000, "output_tokens": 80},
+                        "output": [
+                            {"type": "function_call", "call_id": "c_repeat", "name": "read_file", "arguments": '{"path":"src/auth.py"}'},
+                        ],
+                    },
+                },
+                "https://chatgpt.com/backend-api/codex/responses",
+                "mitm_usage",
+                cfg=cfg,
+                shadow=shadow,
+                session_id="sess-pin",
+            )
+            ledger_rows = [json.loads(ln) for ln in (root / "ledger.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            measured = [r for r in ledger_rows if r.get("status") == "rollover-measured"]
+            self.assertEqual(len(measured), 1)
+            self.assertEqual(measured[0]["source"], "mitm_rollover")
+            self.assertEqual(measured[0]["prompt_tokens"], 12_000)
+            self.assertIn("saved=80.0%", measured[0]["strategy"])
+            self.assertIn("repeat=1", measured[0]["strategy"])
+
+    def test_ws_full_history_reset_with_previous_response_id_compacts_and_strips_prev_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(
+                ledger_path=root / "ledger.jsonl",
+                cache_dir=root / "cache",
+                auto_rollover_enabled=False,
+                auto_compact_enabled=True,
+                auto_compact_min_items=10,
+                auto_compact_min_chars=1_000,
+                auto_compact_tail_keep=2,
+            )
+            store = FrozenPrefixStore()
+            tracker = ToolCallTracker()
+            shadow = SessionShadowStore()
+
+            # Prime shadow store with instructions/tools
+            prime = {
+                "model": "gpt-5.4",
+                "prompt_cache_key": "sess-reset",
+                "instructions": "You are Codex.",
+                "tools": [{"type": "function", "name": "read_file"}],
+                "input": [
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Start"}]},
+                ],
+            }
+            _handle_responses_request_payload(
+                prime, 200, "https://chatgpt.com/backend-api/codex/responses", "mitm_ws",
+                cfg=cfg, store=store, tracker=tracker, shadow=shadow, session_id="sess-reset",
+            )
+            reply = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Ready"}]}
+            shadow.record_response("sess-reset", {"output": [reply]})
+
+            # Simulate WS reset sending full history even though previous_response_id is set
+            items = [prime["input"][0], reply]
+            for i in range(6):
+                items.append({"type": "function_call", "call_id": f"c_{i}", "name": "read_file", "arguments": f'{{"path":"f_{i}.py"}}'})
+                items.append({"type": "function_call_output", "call_id": f"c_{i}", "output": ("line\n" * 60) + f"end_{i}"})
+            items.append({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Summarize"}]})
+
+            raw_payload = {
+                "model": "gpt-5.4",
+                "prompt_cache_key": "sess-reset",
+                "previous_response_id": "resp_old",
+                "input": items,
+            }
+            raw_bytes = len(json.dumps(raw_payload).encode("utf-8"))
+            out, stats = _handle_responses_request_payload(
+                raw_payload, raw_bytes, "https://chatgpt.com/backend-api/codex/responses", "mitm_ws",
+                cfg=cfg, store=store, tracker=tracker, shadow=shadow, session_id="sess-reset",
+            )
+            self.assertIsNotNone(out)
+            assert out is not None
+            self.assertTrue(stats.get("rewritten"))
+            self.assertNotIn("previous_response_id", out)
+            self.assertEqual(out.get("instructions"), "You are Codex.")
+            self.assertEqual(out.get("tools"), [{"type": "function", "name": "read_file"}])
+            self.assertLess(len(out["input"]), len(items))
+            ledger_rows = [json.loads(ln) for ln in (root / "ledger.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(ledger_rows[-1]["status"], "ws-reset-compacted")
+
+    def test_delta_only_large_output_keeps_previous_response_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(
+                ledger_path=root / "ledger.jsonl",
+                cache_dir=root / "cache",
+                auto_rollover_enabled=False,
+            )
+            shadow = SessionShadowStore()
+            prime = {
+                "model": "gpt-5.4",
+                "prompt_cache_key": "sess-delta",
+                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Start"}]}],
+            }
+            shadow.record_request("sess-delta", prime)
+            shadow.record_response("sess-delta", {
+                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Ready"}]}],
+            })
+            payload = {
+                "model": "gpt-5.4",
+                "prompt_cache_key": "sess-delta",
+                "previous_response_id": "resp_old",
+                "input": [{"type": "function_call_output", "call_id": "call_old", "output": "x" * 150_000}],
+            }
+            raw_bytes = len(json.dumps(payload).encode("utf-8"))
+            out, stats = _handle_responses_request_payload(
+                payload, raw_bytes, "https://chatgpt.com/backend-api/codex/responses", "mitm_ws",
+                cfg=cfg, store=FrozenPrefixStore(), tracker=ToolCallTracker(),
+                shadow=shadow, session_id="sess-delta",
+            )
+            self.assertIsNotNone(out)
+            assert out is not None
+            self.assertTrue(stats.get("rewritten"))
+            self.assertEqual(out["previous_response_id"], "resp_old")
+            self.assertEqual(out["input"][0]["call_id"], "call_old")
 
 
 if __name__ == "__main__":

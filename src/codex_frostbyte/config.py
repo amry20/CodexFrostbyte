@@ -138,8 +138,13 @@ class Config:
     auto_compact_min_items: int = 40
     auto_compact_min_chars: int = 140_000
     auto_compact_tail_keep: int = 8
+    delta_output_threshold: int = 3_000
+    delta_output_budget: int = 2_000
     delta_file_threshold: int = 8_000
     delta_file_budget: int = 6_000
+    auto_rollover_enabled: bool = True
+    auto_rollover_token_limit: int = 75_000
+    auto_rollover_tail_keep: int = 4
 
     @classmethod
     def from_env(cls) -> Config:
@@ -172,6 +177,15 @@ class Config:
             auto_compact_tail_keep=_compaction_int(
                 base, "auto_compact_tail_keep", "FROSTBYTE_AUTO_COMPACT_TAIL_KEEP", 8, minimum=2
             ),
+            delta_output_threshold=_env_int("FROSTBYTE_DELTA_OUTPUT_THRESHOLD", 3_000),
+            delta_output_budget=_env_int("FROSTBYTE_DELTA_OUTPUT_BUDGET", 2_000),
             delta_file_threshold=_env_int("FROSTBYTE_DELTA_FILE_THRESHOLD", 8_000),
             delta_file_budget=_env_int("FROSTBYTE_DELTA_FILE_BUDGET", 6_000),
+            auto_rollover_enabled=_compaction_bool(base, "auto_rollover_enabled", "FROSTBYTE_AUTO_ROLLOVER", True),
+            auto_rollover_token_limit=_compaction_int(
+                base, "auto_rollover_token_limit", "FROSTBYTE_AUTO_ROLLOVER_TOKEN_LIMIT", 75_000, minimum=10_000
+            ),
+            auto_rollover_tail_keep=_compaction_int(
+                base, "auto_rollover_tail_keep", "FROSTBYTE_AUTO_ROLLOVER_TAIL_KEEP", 4, minimum=1
+            ),
         )

@@ -1660,7 +1660,9 @@ function renderOutputUsage(d) {
     }
     return true;
   });
-  document.getElementById('usage-count').textContent = fmtNum(usage.turns) + ' responses';
+  const paired = usage.paired || {};
+  document.getElementById('usage-count').textContent =
+    fmtNum(usage.turns) + ' responses · ' + fmtNum(paired.responses) + ' matched to requests';
   document.getElementById('u-output-tok').textContent = fmtNum(usage.output_tokens);
   document.getElementById('u-think-tok').textContent =
     usage.reasoning_available ? fmtNum(usage.reasoning_tokens) : 'n/a';
@@ -1675,7 +1677,7 @@ function renderOutputUsage(d) {
       ? Math.round(100 * r.cached_tokens / r.prompt_tokens) + '%' : '—';
     return '<tr>' +
       '<td class="mono">' + esc(shortTime(r.ts)) + '</td>' +
-      '<td><span class="pill blue">response</span></td>' +
+      '<td><span class="pill blue">' + esc(r.request_status || 'unmatched') + '</span></td>' +
       '<td class="mono cmd-cell">' + esc(r.model || '-') + '</td>' +
       '<td class="mono num">' + promptCell + '</td>' +
       '<td class="mono num">' + fmtNum(r.output_tokens) + ' / ' + reasoning + '</td>' +

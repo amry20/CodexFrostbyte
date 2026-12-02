@@ -398,6 +398,21 @@ class TestDashboardDoctorSupervisor(unittest.TestCase):
             self.assertEqual(metrics["mitm"]["requests"], 1)
             self.assertEqual(metrics["mitm"]["recent"][0]["status"], "passthrough")
 
+    def test_usage_pairs_request_without_session_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "ledger.jsonl"
+            record_saving(ledger, source="mitm_responses", command="/responses",
+                          original_bytes=800, condensed_bytes=200, rewritten=True,
+                          status="auto-compacted", request_id="request-1")
+            record_saving(ledger, source="mitm_usage", command="/responses",
+                          original_bytes=0, condensed_bytes=0, prompt_tokens=100,
+                          cached_tokens=80, output_tokens=10, request_id="request-1")
+            metrics = collect_metrics(Config(ledger_path=ledger), mitm_port=59999)
+            usage = metrics["mitm"]["output_usage"]
+            self.assertEqual(usage["paired"]["responses"], 1)
+            self.assertEqual(usage["paired"]["rewritten_uncached_tokens"], 20)
+            self.assertEqual(usage["recent"][0]["request_status"], "auto-compacted")
+
     def test_doctor_passes_after_install_and_fails_when_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

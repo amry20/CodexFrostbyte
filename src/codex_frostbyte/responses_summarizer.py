@@ -13,6 +13,7 @@ Protocol safety rules:
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
+import copy
 import hashlib
 import json
 import math
@@ -20,6 +21,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 from typing import Any
 
 from .content_filters import (
@@ -649,10 +651,51 @@ def _extract_item_plain_text(item: dict[str, Any]) -> str:
     return ""
 
 
-def _build_epoch_digest(epoch_items: list[Any], raw_chars: int, max_chars: int = 4_000) -> str:
+_EDIT_TOOL_NAMES = {
+    "write_file",
+    "edit_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "apply_patch",
+    "patch_file",
+    "create_file",
+}
+_FILE_ARG_KEYS = ("path", "file_path", "target_file", "AbsolutePath", "Path", "TargetFile", "file")
+
+
+def _extract_tool_file_path(args: Any) -> str:
+    """Extract a file path from JSON or dict tool arguments when present."""
+    parsed: Any = args
+    if isinstance(args, str):
+        s = args.strip()
+        if s.startswith("{"):
+            try:
+                parsed = json.loads(s)
+            except json.JSONDecodeError:
+                parsed = None
+        else:
+            parsed = None
+    if isinstance(parsed, dict):
+        for key in _FILE_ARG_KEYS:
+            val = parsed.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:160]
+    return ""
+
+
+def _build_epoch_digest(
+    epoch_items: list[Any],
+    raw_chars: int,
+    max_chars: int = 4_000,
+    *,
+    pinned_goal: str = "",
+) -> str:
     """Build a deterministic compact digest representing folded conversation turns."""
+    first_user_goal = pinned_goal.strip()
     user_notes: list[str] = []
     tool_actions: list[str] = []
+    modified_files: list[str] = []
+    inspected_files: list[str] = []
     error_notes: list[str] = []
     assistant_notes: list[str] = []
 
@@ -669,8 +712,11 @@ def _build_epoch_digest(epoch_items: list[Any], raw_chars: int, max_chars: int =
             if role == "user":
                 if snippet.startswith("[FROSTBYTE_AUTO_COMPACT"):
                     user_notes.append(txt[:600])
-                elif snippet not in user_notes:
-                    user_notes.append(snippet)
+                else:
+                    if not first_user_goal:
+                        first_user_goal = snippet
+                    if snippet not in user_notes:
+                        user_notes.append(snippet)
             elif role == "assistant":
                 if snippet not in assistant_notes:
                     assistant_notes.append(snippet)
@@ -681,6 +727,14 @@ def _build_epoch_digest(epoch_items: list[Any], raw_chars: int, max_chars: int =
             action = f"{name}: {cmd}" if cmd and cmd != name else (name or cmd)
             if action and action not in tool_actions:
                 tool_actions.append(action[:160])
+            fpath = _extract_tool_file_path(args)
+            if fpath:
+                lower_name = name.lower()
+                if lower_name in _EDIT_TOOL_NAMES or "write" in lower_name or "edit" in lower_name or "patch" in lower_name:
+                    if fpath not in modified_files:
+                        modified_files.append(fpath)
+                elif fpath not in inspected_files and fpath not in modified_files:
+                    inspected_files.append(fpath)
         elif itype in {"function_call_output", "custom_tool_call_output"}:
             sample, _ = _output_text_sample(it)
             for ln in sample.splitlines():
@@ -694,8 +748,15 @@ def _build_epoch_digest(epoch_items: list[Any], raw_chars: int, max_chars: int =
     sections = [
         f"[FROSTBYTE_AUTO_COMPACT epoch_items={len(epoch_items)} raw_chars={raw_chars}]"
     ]
-    if user_notes:
-        sections.append("User goals:\n" + "\n".join(f"- {u}" for u in user_notes[-5:]))
+    if first_user_goal:
+        sections.append(f"Primary goal:\n- {first_user_goal}")
+    recent_users = [u for u in user_notes[-4:] if u != first_user_goal]
+    if recent_users:
+        sections.append("User goals:\n" + "\n".join(f"- {u}" for u in recent_users))
+    if modified_files:
+        sections.append("Modified files:\n" + "\n".join(f"- {f}" for f in modified_files[-12:]))
+    if inspected_files:
+        sections.append("Inspected files:\n" + "\n".join(f"- {f}" for f in inspected_files[-12:]))
     if tool_actions:
         sections.append("Recent tool actions:\n" + "\n".join(f"- {a}" for a in tool_actions[-10:]))
     if error_notes:
@@ -882,3 +943,308 @@ def compact_full_history_payload(
         "condensed_chars": new_chars,
         "frozen_k": split_k,
     }
+
+
+def _tool_action_sig(item: Any) -> str:
+    """Return a normalized tool-call signature for continuity tracking."""
+    if not isinstance(item, dict) or item.get("type") not in {"function_call", "custom_tool_call"}:
+        return ""
+    name = str(item.get("name") or "")
+    args = item.get("arguments") if "arguments" in item else item.get("input", "")
+    cmd = extract_command_from_args(name, args)
+    return f"{name}:{cmd}"[:180] if cmd else name
+
+
+class SessionShadowStore:
+    """Track per-session shadow history and token usage to enable automatic session rollover."""
+
+    def __init__(self, max_sessions: int = 64, max_items_per_session: int = 400) -> None:
+        self._max_sessions = max_sessions
+        self._max_items = max_items_per_session
+        self._sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._alias_to_orig: dict[str, str] = {}
+
+    def resolve_orig_session_id(self, session_id: str) -> str:
+        sid = session_id or ""
+        seen: set[str] = set()
+        while sid in self._alias_to_orig and sid not in seen:
+            seen.add(sid)
+            sid = self._alias_to_orig[sid]
+        return sid
+
+    def _ensure(self, session_id: str) -> dict[str, Any]:
+        sid = self.resolve_orig_session_id(session_id) or "default"
+        entry = self._sessions.get(sid)
+        if entry is None:
+            entry = {
+                "active_session_id": sid,
+                "epoch": 0,
+                "last_input_tokens": 0,
+                "last_cached_tokens": 0,
+                "last_usage_at": 0.0,
+                "instructions": None,
+                "tools": None,
+                "history_items": [],
+                "history_complete": False,
+                "awaiting_response": False,
+                "response_observed": False,
+                "pinned_goal": "",
+                "pending_rollover": None,
+                "last_rollover_report": None,
+            }
+            self._sessions[sid] = entry
+            while len(self._sessions) > self._max_sessions:
+                evicted_sid, _ = self._sessions.popitem(last=False)
+                self._alias_to_orig = {k: v for k, v in self._alias_to_orig.items() if v != evicted_sid}
+        else:
+            self._sessions.move_to_end(sid)
+        return entry
+
+    def active_session_id(self, orig_session_id: str) -> str:
+        if not orig_session_id:
+            return ""
+        resolved = self.resolve_orig_session_id(orig_session_id)
+        entry = self._sessions.get(resolved)
+        if entry is None:
+            return orig_session_id
+        return str(entry.get("active_session_id") or resolved)
+
+    def should_preserve_cache(self, session_id: str, token_limit: int, *, max_age: int = 300) -> bool:
+        """Defer optional history compaction while recent server usage shows a healthy cache."""
+        entry = self._sessions.get(self.resolve_orig_session_id(session_id))
+        if not entry or token_limit <= 0:
+            return False
+        input_tokens = int(entry.get("last_input_tokens") or 0)
+        cached_tokens = int(entry.get("last_cached_tokens") or 0)
+        age = time.monotonic() - float(entry.get("last_usage_at") or 0)
+        return (
+            0 <= age <= max_age
+            and input_tokens > 0
+            and input_tokens < token_limit * 0.8
+            and cached_tokens / input_tokens >= 0.9
+        )
+
+    def has_complete_history_prefix(self, session_id: str, items: list[Any]) -> bool:
+        """Confirm a reset request repeats every observed item since the last fresh request."""
+        entry = self._sessions.get(self.resolve_orig_session_id(session_id))
+        if not entry or not entry.get("history_complete") or not entry.get("response_observed"):
+            return False
+        if entry.get("awaiting_response"):
+            return False
+        history = entry["history_items"]
+        return bool(history) and len(items) > len(history) and items[: len(history)] == history
+
+    def record_request(self, orig_session_id: str, payload: dict[str, Any]) -> None:
+        if not orig_session_id or not isinstance(payload, dict):
+            return
+        entry = self._ensure(orig_session_id)
+        if payload.get("instructions"):
+            entry["instructions"] = payload["instructions"]
+        if payload.get("tools"):
+            entry["tools"] = payload["tools"]
+        items = payload.get("input")
+        if not isinstance(items, list):
+            return
+        copied = [copy.deepcopy(it) for it in items if isinstance(it, dict)]
+        if not copied:
+            return
+        if not entry.get("pinned_goal"):
+            for it in copied:
+                if it.get("type") == "message" and it.get("role") == "user":
+                    txt = _WS_RE.sub(" ", _extract_item_plain_text(it)).strip()
+                    if txt and not txt.startswith("[FROSTBYTE_AUTO_COMPACT"):
+                        entry["pinned_goal"] = txt[:220]
+                        break
+        if payload.get("previous_response_id"):
+            if entry["awaiting_response"]:
+                entry["history_complete"] = False
+            entry["history_items"].extend(copied)
+        else:
+            entry["history_items"] = copied
+            entry["history_complete"] = True
+            entry["response_observed"] = False
+        entry["awaiting_response"] = True
+        if len(entry["history_items"]) > self._max_items:
+            entry["history_complete"] = False
+            entry["history_items"] = entry["history_items"][-self._max_items :]
+
+    def record_response(self, orig_session_id: str, resp_obj: dict[str, Any]) -> None:
+        if not orig_session_id or not isinstance(resp_obj, dict):
+            return
+        entry = self._ensure(orig_session_id)
+        pending = entry.get("pending_rollover")
+        output_items = resp_obj.get("output")
+        if isinstance(output_items, list):
+            entry["awaiting_response"] = False
+            pre_sigs = pending.get("pre_tool_actions") if isinstance(pending, dict) else None
+            for it in output_items:
+                if not isinstance(it, dict):
+                    continue
+                if isinstance(pre_sigs, set) and not pending.get("measured"):
+                    sig = _tool_action_sig(it)
+                    if sig and sig in pre_sigs:
+                        pending["repeated_tool_calls"] = int(pending.get("repeated_tool_calls") or 0) + 1
+                if it.get("type") == "reasoning":
+                    continue
+                entry["history_items"].append(copy.deepcopy(it))
+                entry["response_observed"] = True
+            if len(entry["history_items"]) > self._max_items:
+                entry["history_complete"] = False
+                entry["history_items"] = entry["history_items"][-self._max_items :]
+        usage = resp_obj.get("usage")
+        if isinstance(usage, dict):
+            toks = int(usage.get("input_tokens") or 0)
+            if toks > 50:
+                entry["last_input_tokens"] = toks
+                details = usage.get("input_tokens_details")
+                entry["last_cached_tokens"] = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
+                entry["last_usage_at"] = time.monotonic()
+                if isinstance(pending, dict) and not pending.get("measured"):
+                    pre_toks = int(pending.get("pre_rollover_input_tokens") or 0)
+                    delta = pre_toks - toks
+                    savings_pct = round((delta / pre_toks) * 100.0, 1) if pre_toks > 0 else 0.0
+                    pending["measured"] = True
+                    entry["last_rollover_report"] = {
+                        "epoch": int(pending.get("epoch") or 0),
+                        "session_id": str(entry.get("active_session_id") or orig_session_id),
+                        "pre_rollover_input_tokens": pre_toks,
+                        "post_rollover_input_tokens": toks,
+                        "token_delta": delta,
+                        "token_savings_pct": savings_pct,
+                        "repeated_tool_calls": int(pending.get("repeated_tool_calls") or 0),
+                    }
+
+    def backfill_context(self, orig_session_id: str, payload: dict[str, Any]) -> None:
+        """Populate missing instructions/tools from cached session shadow state."""
+        if not orig_session_id or not isinstance(payload, dict):
+            return
+        resolved = self.resolve_orig_session_id(orig_session_id)
+        entry = self._sessions.get(resolved)
+        if not isinstance(entry, dict):
+            return
+        if not payload.get("instructions") and entry.get("instructions"):
+            payload["instructions"] = entry["instructions"]
+        if not payload.get("tools") and entry.get("tools"):
+            payload["tools"] = entry["tools"]
+
+    def pop_rollover_report(self, orig_session_id: str) -> dict[str, Any] | None:
+        if not orig_session_id:
+            return None
+        resolved = self.resolve_orig_session_id(orig_session_id)
+        entry = self._sessions.get(resolved)
+        if not isinstance(entry, dict):
+            return None
+        report = entry.get("last_rollover_report")
+        if isinstance(report, dict):
+            entry["last_rollover_report"] = None
+            return dict(report)
+        return None
+
+    def should_rollover(
+        self,
+        orig_session_id: str,
+        token_limit: int,
+        payload: dict[str, Any] | None = None,
+    ) -> bool:
+        if not orig_session_id or token_limit <= 0:
+            return False
+        resolved = self.resolve_orig_session_id(orig_session_id)
+        entry = self._sessions.get(resolved)
+        if entry is None:
+            return False
+        if payload and payload.get("previous_response_id"):
+            if not payload.get("instructions") and not entry.get("instructions"):
+                return False
+        return (
+            int(entry.get("last_input_tokens") or 0) >= token_limit
+            and len(entry.get("history_items") or []) >= 2
+        )
+
+    def build_rollover_payload(
+        self,
+        orig_session_id: str,
+        payload: dict[str, Any],
+        *,
+        tail_keep: int = 4,
+    ) -> tuple[dict[str, Any], str, dict[str, Any]]:
+        entry = self._ensure(orig_session_id)
+        if payload.get("instructions"):
+            entry["instructions"] = payload["instructions"]
+        if payload.get("tools"):
+            entry["tools"] = payload["tools"]
+
+        prior_items: list[dict[str, Any]] = list(entry.get("history_items") or [])
+        req_items = payload.get("input")
+        req_list = [copy.deepcopy(it) for it in req_items if isinstance(it, dict)] if isinstance(req_items, list) else []
+
+        if payload.get("previous_response_id"):
+            combined = prior_items + req_list
+        else:
+            combined = req_list or prior_items
+
+        raw_split = max(0, len(combined) - max(1, tail_keep) - len(req_list))
+        split_k = _safe_split_index(combined, 0, raw_split) if combined else 0
+        if split_k == 0 and len(combined) > len(req_list):
+            split_k = _safe_split_index(combined, 0, len(combined) - len(req_list))
+
+        protected_items = [it for it in combined[:split_k] if _is_protected_protocol_item(it)]
+        foldable_items = [it for it in combined[:split_k] if not _is_protected_protocol_item(it)]
+        if not foldable_items:
+            return payload, self.active_session_id(orig_session_id) or orig_session_id, {
+                "rewritten": False,
+                "rolled_over": False,
+            }
+        tail_items = combined[split_k:]
+
+        orig_sid = self.resolve_orig_session_id(orig_session_id)
+        entry = self._ensure(orig_sid)
+        epoch_raw_chars = sum(_item_chars(it) for it in foldable_items)
+        digest_text = _build_epoch_digest(
+            foldable_items,
+            epoch_raw_chars,
+            pinned_goal=str(entry.get("pinned_goal") or ""),
+        )
+        digest_msg = {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": digest_text}],
+        }
+        new_input = protected_items + [digest_msg] + tail_items
+
+        entry["epoch"] = int(entry.get("epoch") or 0) + 1
+        new_sid = f"{orig_sid}-fb{entry['epoch']}"
+        entry["active_session_id"] = new_sid
+        self._alias_to_orig[new_sid] = orig_sid
+        prev_tokens = int(entry.get("last_input_tokens") or 0)
+        entry["last_input_tokens"] = 0
+        entry["history_items"] = [copy.deepcopy(it) for it in new_input]
+        pre_sigs = {sig for sig in (_tool_action_sig(it) for it in foldable_items[-40:]) if sig}
+        entry["pending_rollover"] = {
+            "epoch": entry["epoch"],
+            "pre_rollover_input_tokens": prev_tokens,
+            "pre_tool_actions": pre_sigs,
+            "repeated_tool_calls": 0,
+            "measured": False,
+        }
+
+        out_payload = dict(payload)
+        out_payload.pop("previous_response_id", None)
+        out_payload["input"] = new_input
+        if not out_payload.get("instructions") and entry.get("instructions"):
+            out_payload["instructions"] = entry["instructions"]
+        if not out_payload.get("tools") and entry.get("tools"):
+            out_payload["tools"] = entry["tools"]
+        for key in ("prompt_cache_key", "session_id", "conversation_id"):
+            if key in out_payload or key == "prompt_cache_key":
+                out_payload[key] = new_sid
+
+        return out_payload, new_sid, {
+            "rewritten": True,
+            "rolled_over": True,
+            "old_session_id": orig_session_id,
+            "new_session_id": new_sid,
+            "epoch": entry["epoch"],
+            "previous_input_tokens": prev_tokens,
+            "original_items": len(combined),
+            "new_items": len(new_input),
+        }

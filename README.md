@@ -66,7 +66,7 @@ History rewriting is on by default to reduce total input. To preserve provider p
 
 Optional cache-routing experiment: set `[cache] stable_prompt_cache_key = true` in the same config file and restart the proxy. This replaces an existing `prompt_cache_key` with a stable, model-scoped value across sessions; it never adds the field when absent and never changes prompt content. Exact prefix matching still controls cache hits. Disable with `false` or `FROSTBYTE_STABLE_PROMPT_CACHE_KEY=0` if cached-token usage does not improve or the endpoint rejects it.
 
-For Codex Responses Lite, run `codex-frostbyte native-compact --limit 30000` instead (`install` defaults `model_auto_compact_token_limit = 80000` when unset). This sets Codex's own `model_auto_compact_token_limit` in `~/.codex/config.toml`, preserving a timestamped backup. Restart Codex or start a new session. A lower limit can reduce repeated long prompts but adds compaction calls and can omit older details; compare actual token usage and 5-hour quota before and after rather than treating the threshold as guaranteed savings.
+For Codex Responses Lite, run `codex-frostbyte native-compact --limit 80000` (`install` defaults `model_auto_compact_token_limit = 80000` when unset). This sets Codex's own `model_auto_compact_token_limit` in `~/.codex/config.toml`, preserving a timestamped backup. Restart Codex or start a new session. Avoid setting this limit too low (such as `30000` when system instructions and MCP schemas already use ~15k–25k tokens), because it triggers frequent compaction calls and prompt-cache misses; compare actual token usage and 5-hour quota before and after.
 
 ## Measuring Real Savings (A/B & Handoff)
 

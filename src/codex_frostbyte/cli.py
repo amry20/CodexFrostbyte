@@ -188,7 +188,13 @@ def _cmd_doctor(codex_dir: Path | None = None) -> int:
         except tomllib.TOMLDecodeError:
             native_limit = None
     if native_limit is not None:
-        print(f"[OK] Native auto-compact limit: {native_limit} tokens ({cfg_path})")
+        if isinstance(native_limit, int) and not isinstance(native_limit, bool) and native_limit < 50_000:
+            print(
+                f"[WARN] Native auto-compact limit: {native_limit} tokens is too low and can cause "
+                f"frequent compactions and cache misses; raise it with 'codex-frostbyte native-compact --limit 80000' ({cfg_path})"
+            )
+        else:
+            print(f"[OK] Native auto-compact limit: {native_limit} tokens ({cfg_path})")
     else:
         print(f"[INFO] Native auto-compact limit not set (run 'codex-frostbyte native-compact --limit 80000')")
 

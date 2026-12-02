@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections import OrderedDict
+from html.parser import HTMLParser
 from typing import Any
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
@@ -28,6 +29,21 @@ _TOOL_SEARCH_NAMES = {
     "search_files",
     "glob",
 }
+_TOOL_WEB_NAMES = {
+    "web_fetch",
+    "fetch",
+    "fetch_url",
+    "read_url_content",
+    "web_search",
+    "http_get",
+    "curl",
+    "wget",
+}
+_CMD_WEB_RE = re.compile(
+    r"(?:^|\s|[|;&])(curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|http|lynx|w3m)\b",
+    re.IGNORECASE,
+)
+_HTML_DETECT_RE = re.compile(r"^\s*(?:<!doctype\s+html|<html\b|<head\b|<body\b|<div\b|<p\b|<script\b)", re.IGNORECASE)
 _TOOL_DIFF_NAMES = {"apply_patch", "edit_file", "write_file"}
 
 _CMD_DIFF_RE = re.compile(r"(?i)(?:^|[;&|]\s*)(?:git\s+(?:diff|show)|apply_patch)\b")
@@ -139,8 +155,8 @@ def classify_tool_output(
     command: str = "",
     hint: str = "",
 ) -> str:
-    """Classify tool output into diff, search, log, file, json, or generic."""
-    if hint in {"diff", "search", "log", "file", "json"}:
+    """Classify tool output into diff, search, log, file, json, web, or generic."""
+    if hint in {"diff", "search", "log", "file", "json", "web"}:
         return hint
 
     t_low = (tool_name or "").strip().lower()
@@ -152,6 +168,8 @@ def classify_tool_output(
         return "file"
     if t_low in _TOOL_SEARCH_NAMES or (cmd and _CMD_SEARCH_RE.search(cmd)):
         return "search"
+    if t_low in _TOOL_WEB_NAMES or (cmd and _CMD_WEB_RE.search(cmd)):
+        return "web"
     if cmd and _CMD_LOG_RE.search(cmd):
         return "log"
 
@@ -159,6 +177,9 @@ def classify_tool_output(
     lines = [ln for ln in cleaned.splitlines()[:40] if ln.strip()]
     if not lines:
         return "generic"
+
+    if _HTML_DETECT_RE.match(cleaned):
+        return "web"
 
     if any(ln.startswith("diff --git ") or ln.startswith("*** Begin Patch") for ln in lines):
         return "diff"
@@ -638,6 +659,89 @@ def filter_diff_output(
     return final_text, omitted + extra
 
 
+class _HTMLTextExtractor(HTMLParser):
+    """Zero-dependency HTML-to-text extractor that drops scripts/styles and preserves block breaks."""
+
+    _SKIP_TAGS = {"script", "style", "noscript", "svg", "template"}
+    _BLOCK_TAGS = {
+        "p", "div", "section", "article", "header", "footer", "nav", "aside", "main",
+        "li", "tr", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote",
+        "dt", "dd", "title",
+    }
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+        elif self._skip_depth == 0 and t in self._BLOCK_TAGS:
+            self._chunks.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+        elif self._skip_depth == 0 and t in self._BLOCK_TAGS:
+            self._chunks.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data:
+            self._chunks.append(data)
+
+    def get_text(self) -> str:
+        raw = "".join(self._chunks)
+        out_lines: list[str] = []
+        blank_run = 0
+        for ln in raw.splitlines():
+            collapsed = re.sub(r"[ \t\r\f\v]+", " ", ln).strip()
+            if not collapsed:
+                blank_run += 1
+                if blank_run <= 1 and out_lines:
+                    out_lines.append("")
+                continue
+            blank_run = 0
+            out_lines.append(collapsed)
+        return "\n".join(out_lines).strip()
+
+
+def filter_web_output(
+    text: str,
+    budget_chars: int,
+    *,
+    max_lines: int | None = None,
+) -> tuple[str, int]:
+    """Strip HTML tags/scripts/styles from web fetch outputs and clamp to budget."""
+    cleaned = _ANSI_RE.sub("", text or "")
+    stripped = cleaned.lstrip()
+    is_html = bool(_HTML_DETECT_RE.match(stripped)) or ("</html" in cleaned.lower() or "</body" in cleaned.lower())
+    if is_html:
+        parser = _HTMLTextExtractor()
+        try:
+            parser.feed(cleaned)
+            parser.close()
+            extracted = parser.get_text()
+        except Exception:
+            extracted = re.sub(r"<[^>]+>", " ", cleaned)
+            extracted = re.sub(r"[ \t]+", " ", extracted)
+        lines = [ln for ln in extracted.splitlines() if ln.strip()]
+    else:
+        lines = [ln.rstrip() for ln in cleaned.splitlines() if ln.strip()]
+
+    n = len(lines)
+    if n == 0:
+        return "", 0
+    if len("\n".join(lines)) <= budget_chars and (max_lines is None or n <= max_lines):
+        return "\n".join(lines), 0
+
+    final_text, extra = _clamp_rendered(lines, budget_chars, max_lines)
+    return final_text, extra
+
+
 def condense_by_kind(
     text: str,
     budget_chars: int,
@@ -660,6 +764,9 @@ def condense_by_kind(
         return out, resolved, omitted
     if resolved == "diff":
         out, omitted = filter_diff_output(text, budget_chars, max_lines=max_lines)
+        return out, resolved, omitted
+    if resolved == "web":
+        out, omitted = filter_web_output(text, budget_chars, max_lines=max_lines)
         return out, resolved, omitted
 
     # Generic fallback: head + signal + tail with explicit gap count
